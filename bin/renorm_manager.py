@@ -127,10 +127,43 @@ def _availability_from_status(app, config, status):
             "unchecked": unchecked}
 
 
-def load_display(app, config, cancelled):
-    """Build the read-only Manager snapshot away from the input loop."""
+def _check_installations(app, config, deps, cancelled, validate_all):
+    """Check only selected, required tools unless the user requests every copy."""
+    from concurrent.futures import CancelledError
+
+    def targets():
+        if validate_all:
+            for record in inventory(app, config, config, deps=deps)["packages"]:
+                for candidate in record["candidates"]:
+                    yield record["name"], candidate["path"]
+        else:
+            context = renorm_maintenance.Context(app, config, deps=deps)
+            for name in sorted(context.required_names | context.required_mason):
+                decision = deps.resolve(name, config, probe=False)
+                if decision["status"] == "not-checked":
+                    yield name, decision["candidates"][0]["path"]
+
+    count, issues = 0, []
+    for name, path in targets():
+        if cancelled.is_set():
+            raise CancelledError()
+        result = deps.candidate_evidence(name, path, recheck=validate_all)
+        count += 1
+        if not result.get("ok"):
+            issues.append(name)
+    return count, issues
+
+
+def load_display(app, config, cancelled, *, validate_all=False):
+    """Refresh evidence and build a Manager snapshot away from the input loop."""
     deps = renorm_deps.Dependencies.display_snapshot(app, cancelled)
+    count, issues = _check_installations(app, config, deps, cancelled, validate_all)
+    if count:
+        # Discard pre-check observations, including stale or absent evidence.
+        deps = renorm_deps.Dependencies.display_snapshot(app, cancelled)
     report = overview(app, config, deps=deps)
+    if validate_all:
+        report["validation"] = {"count": count, "issues": issues}
     packages = inventory(app, config, config, deps=deps)
     return deps, report, packages
 
@@ -224,7 +257,7 @@ def overview(app, config=None, *, deps=None):
         })
     if pending:
         warnings.append({"severity": "note", "code": "not-checked",
-                         "message": f"Core checks pending ({len(pending)}). Run renorm manage doctor and reload."})
+                         "message": f"Core checks pending ({len(pending)}). Use Maintenance → Validate All."})
     warnings.extend(reminders)
     availability_report = _availability_from_status(app, config, status)
     python = status.get("python") or {}

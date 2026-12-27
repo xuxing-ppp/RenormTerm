@@ -64,6 +64,9 @@ from resolver facts, stages reviewed plans against configuration snapshots and
 submits them through the common maintenance lock. A missing Core or optional
 dependency only marks corresponding status unavailable. Manager/read-only
 queries and Manager execution subprocesses are not protected runtime activity.
+The Manager display worker fills missing validation evidence for required
+provider targets. Manual Validate All forces fresh checks for every installation
+in the package inventory. Neither path writes execution bindings or configuration.
 
 These records answer different questions and are deliberately separate:
 
@@ -163,8 +166,8 @@ These records answer different questions and are deliberately separate:
 
 ### Review, apply, transactions and recovery
 
-Configuration changes are staged and reviewed as pure configuration v3 edits.
-CLI and Manager share the same pure configuration save core: Apply takes the
+Manager stages configuration edits for review. Settings saves switches on change.
+Both interfaces and the CLI use the same v3 save operation. It takes the
 maintenance lock, requires no active protected runtime, rechecks the file
 snapshot and Python candidate validation, then atomically saves the complete
 configuration only; it never installs, repairs, removes or changes the execution
@@ -270,12 +273,13 @@ directories are preserved rather than deleted.
 
 ## Settings
 
-RenormTerm Settings is a four-section view over
-`settings.json` in the XDG configuration directory. `renorm_settings` owns
-validation, migration and atomic writes; Neovim reads the same file directly.
-`renorm_settings_ui` draws the page and reuses the Manager updates only for
-the originating workspace. Settings never writes `config.json` or package
-state. The single persisted Theme preference drives the Python TUI palette,
+RenormTerm Settings presents two independent stores. `renorm_settings` owns
+validation, migration and atomic writes of preferences in `settings.json`.
+Neovim reads those preferences directly. Built-in switches in Preview,
+Languages and Integrations edit `config.json` through the shared
+`renorm_manager.save_configuration` service with the original snapshot,
+maintenance lock and idle checks. Each reset affects one store only.
+Settings never manages package state. The single persisted Theme preference drives the Python TUI palette,
 Zellij frame hue and Neovim's `background` when a workspace is opened. Theme
 changes are saved only; an existing workspace keeps its current theme until
 it is reopened. Workspace prefixes belong to client presets. The shared

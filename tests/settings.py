@@ -276,12 +276,12 @@ class SettingsUITests(unittest.TestCase):
     def app(self):
         manager = SimpleNamespace(origin=lambda: None, editor=lambda *args: None)
         return SimpleNamespace(CONFIG=self.config, STATE=self.state, ROOT=ROOT,
-                               manager=lambda: manager)
+                               host=SimpleNamespace(DARWIN=False), manager=lambda: manager)
 
     def workspace(self, **kwargs):
         fake = FakeWorkspace(self.config, **kwargs)
         app = SimpleNamespace(CONFIG=self.config, STATE=self.state, ROOT=ROOT,
-                              manager=lambda: fake)
+                              host=SimpleNamespace(DARWIN=True), manager=lambda: fake)
         return fake, app
 
     def test_rows_cover_the_fixed_sections(self):
@@ -292,9 +292,45 @@ class SettingsUITests(unittest.TestCase):
                          ["tab_icons", "temporary_file_tabs", "personal", "tree_follow", "tree_hidden", "tree_ignored"])
         ui.section = 2
         rows = ui.rows()
-        self.assertEqual(len(rows), len(EXPECTED) + 1)
+        self.assertEqual(sum(row["kind"] == "preview" for row in rows), len(EXPECTED))
+        self.assertEqual(sum(row["kind"] == "feature" for row in rows), 5)
         self.assertEqual(rows[-1]["kind"], "typst_save_only")
         self.assertIn(".docx  Word document", [row.get("label") for row in rows])
+
+    def test_workspace_switches_are_view_only_and_languages_expand_on_click(self):
+        fake, app = self.workspace()
+        ui = renorm_settings_ui.SettingsUI(app)
+        ui._handle("3")
+        self.assertEqual(next(row["note"] for row in ui.rows()
+                              if row.get("key") == "image_preview"), "Built in")
+        ui._handle("5")
+        ui.prompt = FakePrompt(height=16, width=48)
+        ui._draw()
+        hit = ui.hits[len(renorm_settings_ui.SECTIONS)]
+        ui.mouse = SimpleNamespace(getmouse=lambda: (
+            0, hit[2], hit[0], 0, renorm_settings_ui.curses.BUTTON1_CLICKED))
+        ui._mouse()
+        self.assertEqual(ui.rows()[1]["role"], "lsp")
+        ui._handle("j")
+        ui._handle(" ")
+        self.assertIn("Close workspaces", ui.notice)
+        self.assertFalse((self.config / "config.json").exists())
+        self.assertFalse(fake.calls)
+
+    def test_invalid_config_keeps_switches_read_only_and_preserves_preferences(self):
+        path = self.config / "config.json"
+        path.write_text('{"version":2}')
+        ui = renorm_settings_ui.SettingsUI(self.app())
+        ui._handle("6")
+        self.assertTrue(ui.switch_error)
+        self.assertFalse(ui.rows())
+        ui._handle(" ")
+        ui._handle("3")
+        self.assertFalse(any(row["kind"] == "feature" for row in ui.rows()))
+        ui._handle("1")
+        ui._handle(" ")
+        self.assertEqual(ui.theme(), "light")
+        self.assertEqual(path.read_text(), '{"version":2}')
 
     def test_workspace_and_tree_settings(self):
         ui = renorm_settings_ui.SettingsUI(self.app())
@@ -389,7 +425,7 @@ class SettingsUITests(unittest.TestCase):
         fake, app = self.workspace(icons=False)
         ui = renorm_settings_ui.SettingsUI(app)
         ui._reset_all()
-        self.assertEqual(ui.notice, "All settings reset")
+        self.assertEqual(ui.notice, "All preferences reset")
         self.assertTrue(fake.icons)
 
     def test_workspace_writes_use_the_existing_editor_rpc(self):
@@ -512,7 +548,7 @@ class SettingsUITests(unittest.TestCase):
 
     def test_draw_is_direct_and_mouse_targets_exist(self):
         ui = renorm_settings_ui.SettingsUI(self.app())
-        for section in range(3):
+        for section in range(len(renorm_settings_ui.SECTIONS)):
             ui.prompt = FakePrompt(height=40)
             ui.section = section
             ui.row = 0
@@ -589,6 +625,12 @@ class SettingsUITests(unittest.TestCase):
             time.sleep(0.2)
             pid, _ = os.waitpid(child, os.WNOHANG)
             self.assertEqual(pid, 0, "Esc closed Settings at the top level")
+            os.write(fd, b"5\n")
+            deadline = time.monotonic() + 5
+            while b"Language server (LSP)" not in output and time.monotonic() < deadline:
+                if select.select([fd], [], [], 0.2)[0]:
+                    output += os.read(fd, 65536)
+            self.assertIn(b"Language server (LSP)", output)
             os.write(fd, b"q")
             deadline = time.monotonic() + 5
             while time.monotonic() < deadline:

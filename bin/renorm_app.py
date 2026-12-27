@@ -1079,7 +1079,7 @@ def feature_message(identifier):
         return (f"{identifier} is unavailable: the global execution plan is unavailable; "
                 "close all workspaces and reopen.")
     if plan.get("configured_features", {}).get(identifier) is not True:
-        return f"{identifier} is off. Enable it in RenormTerm Manager."
+        return f"{identifier} is off. Enable it in renorm settings after closing workspaces."
     feature = catalog.features.get(identifier) or {}
     for tool in feature.get("tools", []):
         record = (plan.get("tools") or {}).get(tool) or {}
@@ -1602,7 +1602,7 @@ def main():
         if action == "install" and renorm_config.snapshot(app_module) is not None:
             raise RuntimeError("Specify --package NAME to install a Private package on an "
                                "existing installation; Feature, Provider and Python edits "
-                               "use --feature/--language/--component/--dep or Manager")
+                               "use --feature/--language/--component/--dep, Settings or Manager")
         if settings.dry_run and action == "install":
             renorm_maintenance.install(app_module, settings)
             return 0

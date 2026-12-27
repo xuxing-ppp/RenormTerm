@@ -37,6 +37,7 @@ import renorm_manager
 import renorm_manager_ui
 import renorm_private
 import renorm_python
+import renorm_settings_ui
 
 
 class FakeManager:
@@ -111,7 +112,7 @@ class ManagerTests(unittest.TestCase):
             directory.mkdir(parents=True, exist_ok=True)
         self.app.manifest = lambda: {}
         self.app.manager = lambda: SimpleNamespace(
-            store=self.app.STATE / "managed",
+            origin=lambda: None, store=self.app.STATE / "managed",
             private=lambda path: path.mkdir(mode=0o700, parents=True, exist_ok=True))
         self.app.zellij_env = lambda make=False: {
             "ZELLIJ_SOCKET_DIR": str(self.base / "sockets")}
@@ -301,8 +302,6 @@ class ManagerTests(unittest.TestCase):
                          ("warning", "optional", "shared"))
         self.assertIn("Optional", warning["message"])
         ui = renorm_manager_ui.ManagerUI(self.app)
-        ui._set_feature(next(iter(base["features"])),
-                        not base["features"][next(iter(base["features"]))])
         ui.stage = json.loads(json.dumps(changed))
         ui._config_plan = lambda: (plan, None)
         ui._start_config_review()
@@ -359,9 +358,8 @@ class ManagerTests(unittest.TestCase):
         first = renorm_manager_ui.ManagerUI(self.app)
         second = renorm_manager_ui.ManagerUI(self.app)
         self.assertFalse((self.app.STATE / "managed" / "manager-instance-standalone.lock").exists())
-        features = list(self.catalog.features)
-        first._toggle_feature(features[0])
-        second._toggle_feature(features[1])
+        first._cycle_policy("typst")
+        second._cycle_policy("rg")
         self.assertNotEqual(first.stage, second.stage)
         self.assertEqual(renorm_config.load(self.app, self.catalog), self.config)
         first_plan = dict(renorm_manager.config_plan(self.app, first.stage),
@@ -403,14 +401,14 @@ class ManagerTests(unittest.TestCase):
     def test_manager_is_not_activity_and_has_no_instance_lock(self):
         import renorm_activity
         ui = renorm_manager_ui.ManagerUI(self.app)
-        ui._toggle_feature(next(iter(self.catalog.features)))
+        ui._cycle_policy("typst")
         self.assertFalse((self.app.STATE / "managed").exists())
         self.assertIsNone(ui._session if hasattr(ui, "_session") else None)
         report = renorm_activity.activity(self.app)
         self.assertFalse(renorm_activity.blocks(report))
         with patch.object(renorm_maintenance, "activity", return_value=active()):
             other = renorm_manager_ui.ManagerUI(self.app)
-            other._toggle_feature(next(iter(self.catalog.features)))
+            other._cycle_policy("typst")
             self.assertEqual(other._entries()[0]["kind"], "heading")
 
     def test_personal_configuration_available_while_loading(self):
@@ -441,14 +439,126 @@ class ManagerTests(unittest.TestCase):
                 else:
                     launch.assert_not_called()
 
+    def test_settings_switches_round_trip_and_reset_without_package_edits(self):
+        ui = renorm_settings_ui.SettingsUI(self.app)
+        ui._handle("5")
+        self.assertEqual([r["key"] for r in ui.rows()], list(self.catalog.languages))
+        ui._handle(curses.KEY_ENTER)
+        self.assertEqual(ui.rows()[1]["role"], "lsp")
+        ui._handle("j")
+        ui._handle(" ")
+        self.assertEqual(ui.rows()[0]["value"], "mixed", ui.notice)
+        saved = renorm_config.load(self.app, self.catalog)
+        self.assertEqual(saved["languages"]["python"],
+                         {"lsp": False, "formatter": True, "linter": True})
+        ui._select_row(0)
+        self.assertEqual(ui.rows()[1]["kind"], "language")
+        ui._handle(" ")
+        self.assertEqual(ui.rows()[0]["value"], "on")
+        ui._handle(" ")
+        self.assertEqual(ui.rows()[0]["value"], "off")
+        ui._handle("6")
+        integrations = {r["key"] for r in ui.rows()}
+        ui._mouse_value(ui.rows()[0], "off")
+        ui._handle("3")
+        previews = {r["key"] for r in ui.rows() if r["kind"] == "feature"}
+        self.assertEqual(previews | integrations, set(self.catalog.features))
+        ui._handle(" ")
+        ui = renorm_settings_ui.SettingsUI(self.app)
+        for key in ("3", "5", "6"):
+            ui._handle(key)
+            self.assertEqual(ui.rows()[0]["value"], "off")
+            if key == "5":
+                ui._reset_section()
+            else:
+                ui._handle("r")
+        self.assertEqual(renorm_config.load(self.app, self.catalog), self.config)
+        self.assertFalse((self.app.CONFIG / "settings.json").exists())
+        self.assertFalse(list(self.app.RUNTIME_DATA.iterdir()))
+
+    def test_settings_respects_activity_and_concurrent_provider_saves(self):
+        ui = renorm_settings_ui.SettingsUI(self.app)
+        ui._handle("6")
+        with patch.object(renorm_maintenance, "activity", return_value=active()):
+            ui._handle(" ")
+            self.assertIn("Close running", ui.notice)
+            self.assertEqual(renorm_config.load(self.app, self.catalog), self.config)
+        manager = renorm_manager_ui.ManagerUI(self.app)
+        manager._cycle_policy("typst")
+        renorm_manager.save_configuration(self.app, manager.stage)
+        ui._handle(" ")
+        self.assertIn("Changed elsewhere", ui.notice)
+        self.assertEqual(renorm_config.load(self.app, self.catalog), manager.stage)
+        ui._handle(" ")
+        saved = renorm_config.load(self.app, self.catalog)
+        self.assertFalse(saved["features"]["persistent_terminals"])
+        self.assertEqual(saved["dependencies"], manager.stage["dependencies"])
+
+    def test_auto_checks_only_missing_selected_tools_and_full_check_covers_copies(self):
+        self.config["dependencies"]["providers"]["typst"] = "shared"
+        second = self.base / "second"
+        second.mkdir()
+        self._isolate_public_tools(self.empty_bin, second)
+        private = self.seed_release("typst") / "typst"
+        first = self.empty_bin / "typst"
+        other = second / "typst"
+        unused = second / "gh"
+        self.config["features"]["github"] = False
+        for path in (first, other, unused):
+            shutil.copy2(private, path)
+        renorm_config.save(self.app, self.config)
+        event = threading.Event()
+        with patch.object(renorm_deps.Dependencies, "check",
+                          side_effect=lambda name, path: ("1.0", "broken" if path == other else "")) as check, \
+                patch.object(renorm_deps.Dependencies, "verify"):
+            _, _, packages = renorm_manager.load_display(self.app, self.config, event)
+            check.assert_called_once_with("typst", first)
+            tool = next(item for item in packages["packages"] if item["name"] == "typst")
+            self.assertEqual(tool["provider_status"], "compatible")
+            check.reset_mock()
+            renorm_manager.load_display(self.app, self.config, event)
+            check.assert_not_called()
+            _, report, _ = renorm_manager.load_display(self.app, self.config, event, validate_all=True)
+            self.assertCountEqual([call.args[1] for call in check.call_args_list],
+                                  [first, other, private, unused])
+            self.assertEqual(report["validation"], {"count": 4, "issues": ["typst"]})
+            self.assertEqual(renorm_config.load(self.app, self.catalog), self.config)
+
+    def _isolate_public_tools(self, *paths):
+        for method, value in (("public_path", list(paths)), ("_clangd_paths", [])):
+            patcher = patch.object(renorm_deps.Dependencies, method, return_value=value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def test_validate_all_confirmation_cancel_and_draft(self):
+        self._isolate_public_tools()
+        ui = renorm_manager_ui.ManagerUI(self.app)
+        ui._cycle_policy("typst")
+        ui._open_page(2)
+        action = next(row for row in ui._entries() if row.get("label") == "Validate All")
+        ui._prompt = SimpleNamespace(confirm=lambda *args, **kwargs: "cancel")
+        ui._activate_entry(action)
+        self.assertIsNone(ui._loading)
+        ui._prompt.confirm = lambda *args, **kwargs: "validate"
+        with ThreadPoolExecutor(max_workers=1) as worker:
+            ui._worker = worker
+            ui._activate_entry(action)
+            cancel = ui._cancelled
+            ui._handle("\x1b")
+            self.assertTrue(cancel.is_set())
+            self.assertFalse(ui._validating_all)
+            ui._activate_entry(action)
+            ui._loading.result(timeout=10)
+            ui._refresh_display()
+            self.assertTrue(any("Checked 0 installations" in row.get("text", "") for row in ui._entries()))
+            self.assertTrue(ui._dirty())
+
     def test_ui_models_match_service_facts_and_keep_record_editing(self):
         ui = renorm_manager_ui.ManagerUI(self.app)
         self.assertEqual(ui._top_page(), "overview")
         self.assertTrue(ui._overview_entries())
-        ui.page = "features"
-        entries = ui._feature_entries()
-        self.assertTrue(any(entry.get("payload", {}).get("kind") == "feature"
-                            for entry in entries))
+        self.assertEqual(list(dict(renorm_manager_ui.PAGES)), ["overview", "packages", "maintenance"])
+        self.assertTrue(any("renorm settings" in item.get("text", "") for item in ui._entries()))
         ui.page = "packages"
         records, error = ui._filtered_packages()
         self.assertIsNone(error)
@@ -483,15 +593,15 @@ class ManagerTests(unittest.TestCase):
         for key in ("\t", curses.KEY_BTAB, curses.KEY_LEFT, curses.KEY_RIGHT, "l", "h", " "):
             ui._handle(key)
             self.assertTrue(ui.menu_focus)
-            self.assertEqual(ui.tabs["features"], "language")
+            self.assertEqual(ui.tabs["packages"], "all")
         ui._handle(curses.KEY_ENTER)
         self.assertFalse(ui.menu_focus)
         ui._handle("\t")
-        self.assertEqual(ui.tabs["features"], "preview")
+        self.assertEqual(ui.tabs["packages"], "core")
         ui._handle("\x1b")
         self.assertTrue(ui.menu_focus)
         ui._draw_menu(24, 100)
-        with patch.object(ui, "_get_mouse", return_value=(0, 5, 8, 0, curses.BUTTON1_CLICKED)):
+        with patch.object(ui, "_get_mouse", return_value=(0, 5, 6, 0, curses.BUTTON1_CLICKED)):
             ui._handle(curses.KEY_MOUSE)
         self.assertFalse(ui.menu_focus)
         self.assertEqual(ui.page, "packages")
@@ -505,15 +615,15 @@ class ManagerTests(unittest.TestCase):
         ui._screen = SimpleNamespace(getmaxyx=lambda: (20, width), erase=lambda: None,
                                      bkgdset=lambda *args: None)
         entries = [{"kind": "row", "id": name, "label": name, "status": status,
-                    "state": "on", "detail": "tool", "payload": {"kind": "language", "id": name}}
+                    "provider": "Shared", "detail": "1.0", "payload": {"kind": "package", "name": name}}
                    for name, status in (("中文" * 30, "Available"), ("Lua", "Unavailable"))]
         for width in (48, 80, 112):
             with self.subTest(width=width), patch.object(ui, "_entries", return_value=entries), \
                     patch.object(ui, "_put") as put:
                 ui._draw()
                 cells = {call.args[2]: call.args for call in put.call_args_list}
-                self.assertEqual(cells["Readiness"][1], cells["Available"][1])
-                self.assertEqual(cells["Readiness"][1], cells["Unavailable"][1])
+                self.assertEqual(cells["Status"][1], cells["Available"][1])
+                self.assertEqual(cells["Status"][1], cells["Unavailable"][1])
                 self.assertEqual(cells["Available"][3], "selected_success")
                 self.assertEqual(cells["Unavailable"][3], "warning")
                 self.assertEqual(cells[ui._glyph("▶", ">")][0], cells["Available"][0])
@@ -523,8 +633,8 @@ class ManagerTests(unittest.TestCase):
                 with patch.object(ui, "_get_mouse", return_value=(
                         0, cells["Unavailable"][1], cells["Unavailable"][0], 0, curses.BUTTON1_CLICKED)):
                     ui._mouse()
-                self.assertIn("Lua", ui.expanded_languages)
-                ui.expanded_languages.clear()
+                self.assertEqual(ui.detail["name"], "Lua")
+                ui._handle("\x1b")
                 ui.selection.clear()
 
     def test_loading_allows_navigation_and_reload_discards_old_result(self):
@@ -548,22 +658,17 @@ class ManagerTests(unittest.TestCase):
             ui._refresh_display()
             try:
                 self.assertTrue(started.wait(2))
-                self.assertTrue(any("Loading" in row.get("text", "") for row in ui._entries()))
+                self.assertTrue(any("Checking" in row.get("text", "") for row in ui._entries()))
                 ui._handle(curses.KEY_DOWN)
-                self.assertEqual(ui.page, "features")
-                ui._handle("\n")
-                self.assertFalse(any(row.get("id", "").startswith("component:") for row in ui._entries()))
-                ui._handle("\n")
-                self.assertTrue(any(row.get("id", "").startswith("component:") for row in ui._entries()))
-                self.assertFalse(ui._dirty())
-                self.assertTrue(any(row.get("id", "").startswith("language:") for row in ui._entries()))
-                ui._handle(curses.KEY_RIGHT)
-                self.assertEqual(ui.tabs["features"], "preview")
-                ui._handle("\x1b")
-                ui._handle(curses.KEY_DOWN)
-                ui._handle("\n")
                 self.assertEqual(ui.page, "packages")
-                self.assertIn("Loading", ui._entries()[0]["text"])
+                ui._handle("\n")
+                self.assertFalse(any(row.get("id", "").startswith("package:") for row in ui._entries()))
+                ui._handle("\n")
+                self.assertFalse(ui._dirty())
+                ui._handle(curses.KEY_RIGHT)
+                self.assertEqual(ui.tabs["packages"], "core")
+                ui._handle(curses.KEY_LEFT)
+                self.assertIn("Checking", ui._entries()[0]["text"])
                 ui._handle("r")
                 self.assertTrue(calls[0].is_set())
                 ui._refresh_display()
@@ -571,25 +676,25 @@ class ManagerTests(unittest.TestCase):
                 release.set()
             ui._loading.result(timeout=5)
             ui._refresh_display()
-            self.assertNotIn("obsolete", ui._status_cache["base"][0])
+            self.assertNotIn("obsolete", ui._status()[0])
             ui._handle("l")
             self.assertEqual(ui.tabs["packages"], "core")
             self.assertTrue(all(item.get("category", "core") == "core"
                                 for item in ui._filtered_packages()[0]))
             ui._handle("2")
-            self.assertEqual(ui.tabs["features"], "preview")
-            self.assertTrue(any(row.get("id", "").startswith("feature:") for row in ui._entries()))
+            self.assertEqual(ui.tabs["packages"], "core")
+            self.assertTrue(any(row.get("id", "").startswith("package:") for row in ui._entries()))
 
     def test_display_reuses_health_until_reload_and_does_not_launch_tool_probes(self):
         self.seed_release("typst")
         ui = renorm_manager_ui.ManagerUI(self.app)
-        ui._handle("3")
+        ui._handle("2")
         with patch.object(renorm_private, "load", wraps=renorm_private.load) as load, \
                 patch.object(renorm_private, "health", wraps=renorm_private.health) as health, \
                 patch("renorm_validation.probe_candidate", side_effect=AssertionError("probe")):
             self.assertIsNone(ui._inventory()[1])
-            ui._toggle_language("python")
-            self.assertIsNone(ui._availability()[1])
+            ui._cycle_policy("typst")
+            self.assertIsNone(ui._status()[1])
             self.assertIsNone(ui._inventory()[1])
             ui._package_detail_entries("typst")
             self.assertEqual(load.call_count, 1)
@@ -633,7 +738,8 @@ class ManagerTests(unittest.TestCase):
             captured = bytearray()
             try:
                 deadline = time.monotonic() + 15
-                sent = False
+                steps = [(b"Maintenance", b"3\njj\n"), (b"Run checks on all installed tools", b"v"),
+                         (b"Checked ", b"q")]
                 while time.monotonic() < deadline:
                     ready, _, _ = select.select([master], [], [], 0.1)
                     if ready:
@@ -642,11 +748,9 @@ class ManagerTests(unittest.TestCase):
                         except OSError:
                             chunk = b""
                         captured.extend(chunk)
-                    text = captured.decode("utf-8", "replace")
-                    if not sent and "RenormTerm Manager" in text and "Overview" in text:
-                        if "Unavailable Core dependencies" in text or "Maintenance" in text:
-                            os.write(master, b"q")
-                            sent = True
+                    if steps and steps[0][0] in captured:
+                        _, keys = steps.pop(0)
+                        os.write(master, keys)
                     if process.poll() is not None:
                         break
                 if process.poll() is None:
@@ -660,6 +764,8 @@ class ManagerTests(unittest.TestCase):
             self.assertEqual(process.returncode, 0, output[-2000:])
             self.assertIn("RenormTerm Manager", output)
             self.assertIn("Overview", output)
+            self.assertFalse(steps, output[-1800:])
+            self.assertNotIn("Features", output)
             self.assertEqual(config_path.read_bytes(), before)
             self.assertFalse((layout.state / "renormterm" / "managed").exists())
 
@@ -760,7 +866,7 @@ class ManagerTests(unittest.TestCase):
         temporary, prepared = self.prepare_upgrade_stub("upgrade-cancel")
         with patch.object(renorm_manager, "prepare_upgrade", return_value=prepared) as prepare, \
                 patch.object(ui, "_run_plan") as apply:
-            ui._handle("4")
+            ui._handle("3")
             self.assertIn("Clean Up", [row.get("text") for row in ui._entries()])
             ui._handle("\n")
             self.assertEqual(ui._selected_entry()["id"], "action:upgrade-review")
@@ -776,7 +882,7 @@ class ManagerTests(unittest.TestCase):
 
     def test_inline_upgrade_target_mouse_and_error_return(self):
         ui = renorm_manager_ui.ManagerUI(self.app)
-        ui._open_page(3)
+        ui._open_page(2)
         ui._handle(curses.KEY_DOWN)
         ui._handle("\n")
         for key in "v1.2.3":
@@ -785,7 +891,7 @@ class ManagerTests(unittest.TestCase):
         self.assertEqual(ui._selected_entry()["id"], "action:upgrade-review")
         ui._handle(curses.KEY_DOWN)
         ui._handle("\n")
-        ui._handle("4")
+        ui._handle("3")
         ui._handle("\x1b")
         self.assertEqual(ui._upgrade_input, "v1.2.3")
         ui._row_hits[5] = (2, next(row for row in ui._entries()
@@ -807,7 +913,7 @@ class ManagerTests(unittest.TestCase):
         residual.mkdir(parents=True)
         (residual / "file").write_text("residual")
         ui = renorm_manager_ui.ManagerUI(self.app)
-        ui._open_page(3)
+        ui._open_page(2)
         with ThreadPoolExecutor(max_workers=1) as worker:
             ui._worker = worker
             ui._refresh_display()
@@ -821,6 +927,8 @@ class ManagerTests(unittest.TestCase):
         ui._toggle_entry(residual_entry)
         self.assertIn(str(residual), ui._clean_selected)
         ui._handle(curses.KEY_DOWN)
+        ui._handle(curses.KEY_DOWN)
+        self.assertEqual(ui._selected_entry()["id"], "action:validate-all")
         ui._handle(curses.KEY_DOWN)
         self.assertEqual(ui._selected_entry()["id"], "action:restore-personal")
         ui._handle(curses.KEY_DOWN)
@@ -886,9 +994,8 @@ class ManagerTests(unittest.TestCase):
         original_snapshot = renorm_config.snapshot(self.app)
         self.assertEqual(first.base_snapshot, original_snapshot)
         self.assertEqual(second.base_snapshot, original_snapshot)
-        features = list(self.catalog.features)
-        first._toggle_feature(features[0])
-        second._toggle_feature(features[1])
+        first._cycle_policy("typst")
+        second._cycle_policy("rg")
         # A's review uses the snapshot captured for its draft without re-reading
         # the configuration through renorm_config.load().
         with patch.object(renorm_config, "load",
@@ -896,15 +1003,15 @@ class ManagerTests(unittest.TestCase):
             plan, error = first._config_plan()
         self.assertIsNone(error)
         self.assertEqual(plan["base"], renorm_manager.snapshot_digest(original_snapshot))
-        self.assertEqual([item["id"] for item in plan["changes"]["features"]], [features[0]])
+        self.assertEqual([item["name"] for item in plan["changes"]["providers"]], ["typst"])
         # A saves first through the real maintenance lock and configuration core.
         first._start_config_review()
         self.assertEqual(first.mode, "review")
         with patch.object(first, "_run_plan", side_effect=self.apply_reviewed_config):
             first._apply_review()
         saved = renorm_config.load(self.app, self.catalog)
-        self.assertNotEqual(saved["features"][features[0]], self.config["features"][features[0]])
-        self.assertEqual(saved["features"][features[1]], self.config["features"][features[1]])
+        self.assertNotEqual(saved["dependencies"]["providers"]["typst"], self.config["dependencies"]["providers"]["typst"])
+        self.assertEqual(saved["dependencies"]["providers"]["rg"], self.config["dependencies"]["providers"]["rg"])
         self.assertNotEqual(renorm_config.snapshot(self.app), second.base_snapshot)
         # B clicks Review only after A saved: its old draft must be rejected,
         # not re-planned against the new disk snapshot.
@@ -930,7 +1037,7 @@ class ManagerTests(unittest.TestCase):
 
     def test_reload_reads_draft_and_snapshot_from_the_same_revision(self):
         ui = renorm_manager_ui.ManagerUI(self.app)
-        ui._toggle_feature("github")
+        ui._cycle_policy("typst")
         changed = self.catalog.default_config()
         changed["features"]["git"] = False
         previous = ui.base_snapshot
@@ -952,16 +1059,12 @@ class ManagerTests(unittest.TestCase):
             self.assertEqual(result["components"]["python"]["lsp"], expected)
             report["tools"][0]["status"] = "uninstalled"
         ui = renorm_manager_ui.ManagerUI(self.app)
-        ui.expanded_languages.update(ui.catalog.languages)
-        with patch.object(ui, "_availability", return_value=(None, "probe failed")):
-            rows = [row for row in ui._feature_entries() if row.get("state") == "on" and row["payload"]["kind"] in ("feature", "component")]
-        self.assertTrue(rows)
-        self.assertTrue(all(row["status"] == "Not checked" for row in rows))
+        ui._load_error = "probe failed"
+        self.assertTrue(any("probe failed" in row.get("text", "") for row in ui._entries()))
 
     def test_reload_action_preserves_draft_when_disk_snapshot_unchanged(self):
         ui = renorm_manager_ui.ManagerUI(self.app)
-        features = list(self.catalog.features)
-        ui._toggle_feature(features[0])
+        ui._cycle_policy("typst")
         draft = json.loads(json.dumps(ui.stage))
         base_snapshot = ui.base_snapshot
         ui._reload_action()
@@ -976,9 +1079,8 @@ class ManagerTests(unittest.TestCase):
     def test_reload_action_discards_draft_after_other_manager_save(self):
         first = renorm_manager_ui.ManagerUI(self.app)
         second = renorm_manager_ui.ManagerUI(self.app)
-        features = list(self.catalog.features)
-        second._toggle_feature(features[1])
-        first._toggle_feature(features[0])
+        second._cycle_policy("rg")
+        first._cycle_policy("typst")
         first._start_config_review()
         with patch.object(first, "_run_plan", side_effect=self.apply_reviewed_config):
             first._apply_review()
@@ -994,23 +1096,22 @@ class ManagerTests(unittest.TestCase):
         self.assertIsNone(second.review)
         self.assertIn("discarded", second.notice)
         # The refreshed Manager reviews and saves against the new snapshot.
-        second._toggle_feature(features[1])
+        second._cycle_policy("rg")
         second._start_config_review()
         self.assertEqual(second.mode, "review")
         with patch.object(second, "_run_plan", side_effect=self.apply_reviewed_config):
             second._apply_review()
         final = renorm_config.load(self.app, self.catalog)
-        self.assertEqual(final["features"][features[0]], saved["features"][features[0]])
-        self.assertEqual(final["features"][features[1]],
-                         not saved["features"][features[1]])
+        self.assertEqual(final["dependencies"]["providers"]["typst"], saved["dependencies"]["providers"]["typst"])
+        self.assertNotEqual(final["dependencies"]["providers"]["rg"],
+                            saved["dependencies"]["providers"]["rg"])
         self.assertEqual(second.base_config, final)
         self.assertEqual(second.base_snapshot, renorm_config.snapshot(self.app))
         self.assertEqual(second.stage, final)
 
     def test_reload_action_failure_preserves_state_and_recovers(self):
         ui = renorm_manager_ui.ManagerUI(self.app)
-        features = list(self.catalog.features)
-        ui._toggle_feature(features[0])
+        ui._cycle_policy("typst")
         draft = json.loads(json.dumps(ui.stage))
         base_snapshot = ui.base_snapshot
         config_file = renorm_config.config_path(self.app)
@@ -1044,7 +1145,7 @@ class ManagerTests(unittest.TestCase):
             ui._start_config_review()
             ui._apply_review()
         saved = renorm_config.load(self.app, self.catalog)
-        self.assertNotEqual(saved["features"][features[0]], self.config["features"][features[0]])
+        self.assertNotEqual(saved["dependencies"]["providers"]["typst"], self.config["dependencies"]["providers"]["typst"])
 
     def test_manager_exits_after_successful_upgrade_and_cleans_temporary_resources(self):
         ui = renorm_manager_ui.ManagerUI(self.app)

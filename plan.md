@@ -11,7 +11,7 @@
 | 第 7 阶段 | 验收、部署与试用 | Mac 和 Ubuntu 验收通过后备份并部署，日常使用中发现的问题在本分支修复 |
 | 第 8 阶段 | 确认稳定后合并 | 归档试用结果，合并到 `dev`，正式发布另行安排 |
 
-常用语言开关保留在 Manager → Features。个人配置修复和换机操作见[安装指南](docs/installation.md#moving-your-editor-to-another-machine)。
+常用语言开关放在 Settings → Languages。个人配置修复和换机操作见[安装指南](docs/installation.md#moving-your-editor-to-another-machine)。
 
 ## 用户要能做到什么
 
@@ -30,7 +30,7 @@
 | 核心插件 | 保留文件浏览、标签栏、快捷键菜单、语法解析和预览实际调用的部分。内置版本继续锁定 |
 | 默认编辑习惯 | 首装提供可读、带注释的个人配置。已有配置不覆盖，删除某项后升级不自动补回 |
 | 个人插件 | 用户决定配对、补全、Git 行提示、格式化、检查等。复用 Neovim 生态，安装和版本记录与核心分开 |
-| 普通语言工具 | Manager 保留 Python、C/C++、Lua、Markdown、Shell、JSON、TOML、LaTeX 等的开关及 Private / Shared 来源。个人清单可以改用自己的工具。新增语言无需加入 RenormTerm 的依赖清单 |
+| 普通语言工具 | Settings 管理 Python、C/C++、Lua、Markdown、Shell、JSON、TOML、LaTeX 等的开关，Manager 管理 Private / Shared 来源。个人清单可以改用自己的工具。新增语言无需加入 RenormTerm 的依赖清单 |
 | 跨组件工具 | Tinymist 参与预览和双向跳转，Typst CLI 参与编译和文档转换，继续由本体管理。Python 环境与新终端联动单独保留 |
 
 本体依赖继续使用现有 Catalog、验证、Provider 和执行计划。个人扩展不成为本体依赖的替代来源。个人 Lua 和插件会执行代码，只加载用户主动信任的私有配置。保留项目文件的正常作用，区分应用主动导入与外部工具自行读取的设置，不承诺系统级沙箱隔离。
@@ -43,9 +43,9 @@
 
 ## Settings 与个人配置
 
-Settings 管理 RenormTerm 的使用偏好，Manager 管理本体功能和软件，个人 Lua 管理 Neovim 编辑习惯。推荐配置保留原生操作，默认提供自动配对、补全和方向键跨行等便利功能。上下箭头按屏幕显示行移动，保留原生 j/k 和计数移动。行号、缩进、注释、插件、语言服务和普通键位只在个人配置中调整。
+Settings 管理使用偏好和内置功能开关，Manager 管理软件、来源和检查，个人 Lua 管理 Neovim 编辑习惯。推荐配置保留原生操作，默认提供自动配对、补全和方向键跨行等便利功能。上下箭头按屏幕显示行移动，保留原生 j/k 和计数移动。行号、缩进、注释、插件、自定义语言服务和普通键位在个人配置中调整。
 
-保留 Appearance、Editor、Preview 的现有选项、位置和数字导航，追加 Workspace。共新增五项偏好和一个操作入口。
+保留 Appearance、Editor、Preview、Workspace 的 1 至 4 导航，在 Preview 内增加查看器开关，追加第 5 页 Languages 和第 6 页 Integrations。下表列出原有四页的偏好和个人配置入口。
 
 | 页面与项目 | 初始值 | 行为与生效时机 |
 | --- | --- | --- |
@@ -58,7 +58,7 @@ Settings 管理 RenormTerm 的使用偏好，Manager 管理本体功能和软件
 
 文件树三项在下次创建工作区文件树时读取。保留树内临时切换、定位新建文件和恢复展开状态的行为，临时显示不回写默认值。跟随文件不抢编辑焦点，不因终端、预览或树外文件切换项目根目录。独立目录选择器维持现状。
 
-沿用 `settings.json` 和现有 Python 写入入口，旧文件缺项使用默认值。复用校验、单项／分组／全部重置和生效提示，重置不得触碰个人仓库。快捷键动作仍以 `config/shortcuts.json` 为准，避免在多个消费者各自定义延迟默认值。
+普通偏好沿用 `settings.json` 和现有 Python 写入入口，旧文件缺项使用默认值。复用校验、单项／分组／全部重置和生效提示，重置不得触碰个人仓库。快捷键动作仍以 `config/shortcuts.json` 为准，避免在多个消费者各自定义延迟默认值。
 
 ### 快捷键实施约束
 
@@ -66,14 +66,14 @@ Settings 管理 RenormTerm 的使用偏好，Manager 管理本体功能和软件
 - 区分保存的偏好和当前连接实际使用的前缀。启动、帮助和错误提示使用实际生效值。多个客户端共用的编辑器无法确定当前连接时，使用“工作区前缀”等中性提示，不能误报某个客户端的键位。切换、分离和关闭仍只作用于发起连接。
 - 提示延迟复用现有 which-key 和 Zellij popup 的 `hint_delay` 传参路径，验证 0 ms 与快速连按。优先沿用已有插件接口，避免为偏好设置重建 WASM。
 
-## Manager 第四阶段方案
+## Manager 与 Settings 分工（第七阶段试用修订）
 
 按用户任务重排现有界面。先在现有页面试放入口，避免增加新的管理层级。
 
 | 位置 | 变更 | 用户可执行的操作 |
 | --- | --- | --- |
 | Overview | 只呈现影响本体和集成功能的问题，增加个人配置位置 | 打开个人配置目录或入口文件。即使编辑器损坏也显示可复制的路径 |
-| Features | 保留 Language Support 的常用语言和组件，插件开关放在个人配置 | 保留独立开关及具体不可用原因。关闭语言编辑支持仍可使用已启用的预览 |
+| Settings | 预览、语言、集成开关分别进入 Preview、Languages、Integrations，插件仍由个人配置管理 | 共用原有 `config.json` 配置写入、活动保护及并发检查。关闭语言编辑支持仍可使用已启用的预览 |
 | Packages | 保留普通语言包的安装、Provider、修复与卸载 | 常用工具可选 Private 或 Shared，不管理个人 Mason 目录 |
 | Maintenance | 保留现有升级与清理审阅。提供一次明确的个人环境恢复操作 | 先看将要安装、缺失和存在冲突的项目，再确认恢复。失败可重试，不清除无关扩展 |
 | Neovim 内 | 用现有命令管理个人插件和语言工具 | 在配置入口附近给出简短操作提示。确认隔离有效后才开放个人管理命令 |
@@ -110,7 +110,7 @@ Settings 管理 RenormTerm 的使用偏好，Manager 管理本体功能和软件
 
 ### 4. 精简本体与 Manager，完善 Settings
 
-- 保留四页。常用工具默认沿用 managed 声明和已验证的执行计划。额外工具由 tools.lua 声明，插件由 plugins.lua 声明。Maintenance 提供两个恢复命令的共用入口。避免两个管理器同时拥有同一个安装目录。
+- 试用反馈后 Manager 收为 Overview、Packages、Maintenance 三页。常用工具默认沿用 managed 声明和已验证的执行计划。额外工具由 tools.lua 声明，插件由 plugins.lua 声明。Maintenance 提供两个恢复命令的共用入口。避免两个管理器同时拥有同一个安装目录。
 - 普通 Private 语言工具首次明确安装时用 Mason 当前可用版本，保存实际版本与收据，修复按安装记录重装。Tinymist 和本体依赖继续锁定。Shared 只验证和使用，缺失不跨来源回退。个人 Mason 默认不指定版本，可显式固定，沿用原生工具更新。
 - 用键盘、鼠标、窄窗口、后台加载中切页和无可用 Neovim 的场景验证新入口。检查 Manager 与 CLI 审阅内容一致，Doctor 不再要求安装个人 LSP。
 - 分两批交付偏好。先验证文件树三项的组合、临时切换、恢复和焦点，再接入 Workspace 前缀与延迟。扩展 `tests/settings.py` 和 `tests/project-unit.py` 覆盖旧设置缺项、非法值、保存与重置、第四页导航、基础绑定与客户端预设、覆盖优先级和透传序列。
@@ -135,10 +135,10 @@ Settings 管理 RenormTerm 的使用偏好，Manager 管理本体功能和软件
 - 在干净环境只带走个人仓库，恢复已声明的插件、语言工具和编辑行为。排除缓存、密钥、历史、本机绝对路径和下载物。验证恢复不重置本机 Settings。用实际文件检查语言服务是否工作。
 - 结合验证结果，评估是否需要临时跳过个人配置启动、对比默认模板和备份后按文件恢复。优先复用现有修复入口与 Neovim 原生能力，不增加独立诊断页面。
 
-#### 第 6 阶段的界面决定
+#### 界面决定（第七阶段试用修订）
 
-- 在 Packages 查看安装情况。Features 的 Default 表示内置功能开关，Readiness 表示所需工具是否就绪。在实际文件中用 `:checkhealth vim.lsp` 查看接入的语言服务。
-- 保留 Features 的语言、预览和集成开关，Settings 不重复保存。暂不即时启停语言服务，避免误停个人服务或影响 Typst 预览。
+- 在 Settings 修改内置开关。Languages 用 Enter 展开、Space 切换。状态保存在原配置文件，切换不安装软件，重置偏好不覆盖这些开关。暂不即时启停语言服务。在实际文件中用 `:checkhealth vim.lsp` 查看接入的语言服务。
+- Manager 移除 Features。Overview 提醒哪些已开启功能不可用，Packages 显示安装情况。打开或按 `r` 刷新时，后台只补查当前所需且缺少有效结果的工具。Maintenance → Validate All 经确认后复查所有已发现的安装副本，允许取消，不改变软件、来源或执行目标。
 - 沿用 Personal configuration 修复文件和 Maintenance 恢复下载。工作区外可以跳过个人启动代码打开配置，版本比较与按文件恢复交给 Git。暂不增加诊断页面、启动模式和备份按钮。
 
 ### 7. 验收、部署与试用

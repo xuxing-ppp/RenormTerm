@@ -372,7 +372,7 @@ class Manager:
 
     def _new_terminal(self, workspace, venv=None, shell=None):
         if not self.tmux_available():
-            raise RuntimeError("Persistent terminals require tmux. Enable Persistent Terminals in RenormTerm Manager.")
+            raise RuntimeError("Check Persistent Terminals in Settings → Integrations and tmux in Manager → Packages.")
         with self.locked() as data:
             project = data["workspaces"].get(workspace)
             live = self.live()
@@ -427,7 +427,7 @@ class Manager:
 
     def client(self, identifier):
         if not self.tmux_available():
-            raise RuntimeError("Persistent terminals require tmux. Enable Persistent Terminals in RenormTerm Manager.")
+            raise RuntimeError("Check Persistent Terminals in Settings → Integrations and tmux in Manager → Packages.")
         with self.locked() as data:
             record = data["terminals"].get(identifier)
             if not record:

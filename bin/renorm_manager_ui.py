@@ -26,12 +26,9 @@ from renorm_prompt import (ESCAPE, PALETTES, MouseInput, Prompt, clean,
                            printable_input, terminal_ui, wheel_delta)
 
 
-PAGES = (("overview", "Overview"), ("features", "Features"),
-         ("packages", "Packages"), ("maintenance", "Maintenance"))
+PAGES = (("overview", "Overview"), ("packages", "Packages"), ("maintenance", "Maintenance"))
 
 TABS = {
-    "features": (("language", "Language Support"), ("preview", "Preview & Docs"),
-                 ("integrations", "Integrations")),
     "packages": (("all", "All"), ("core", "Core"), ("optional", "Optional"),
                  ("language-tools", "Language Tools")),
 }
@@ -62,12 +59,12 @@ class ManagerUI:
         self._load_initial_config()
         self.page = "overview"
         self.menu_focus = True
-        self.expanded_languages = set()
         self.tabs = {page: items[0][0] for page, items in TABS.items()}
         self._menu_hits = []
         self._row_hits = {}
         self._worker = None
         self._loading = None
+        self._validating_all = False
         self._load_error = None
         self._deps = None
         self.detail = None
@@ -84,8 +81,6 @@ class ManagerUI:
         self._package_editing = False
         self.selection = {}
         self.scroll = {}
-        self._status_cache = {}
-        self._availability_cache = {}
         self._inventory_cache = {}
         self._overview_cache = None
         self._plan_cache = {}
@@ -152,16 +147,19 @@ class ManagerUI:
     def _cancel_load(self):
         if self._loading is not None:
             self._cancelled.set()
+            self._validating_all = False
             self._loading.cancel()
             self._loading = None
 
-    def _invalidate(self):
+    def _invalidate_display(self):
         self._cancel_load()
         self._load_error = None
         self._deps = None
-        self._status_cache.clear()
         self._overview_cache = None
         self._clear_draft_views()
+
+    def _invalidate(self):
+        self._invalidate_display()
         if self._clean_task is not None:
             self._clean_task.cancel()
             self._clean_task = None
@@ -169,13 +167,11 @@ class ManagerUI:
         self._clean_selected = None
 
     def _clear_draft_views(self):
-        self._availability_cache.clear()
         self._inventory_cache.clear()
         self._plan_cache.clear()
 
     def _after_edit(self):
         self._clear_draft_views()
-        self._status_cache.pop("draft", None)
         self.config_conflict = False
 
     def _dirty(self):
@@ -243,13 +239,19 @@ class ManagerUI:
             self._deps, report, packages = self._loading.result()
         except Exception as error:
             self._load_error = str(error) or type(error).__name__
+            self._set_notice("Check failed. Press r to reload. " + self._load_error, "warning")
         else:
+            if self._validating_all:
+                if self.page == "maintenance":
+                    self._set_notice("")
+                else:
+                    self._set_notice(*self._validation_summary(report["validation"]))
             self._overview_cache = (report, None)
-            self._status_cache["base"] = (report["status"], None)
             key = renorm_manager.canonical(self.base_config)
             self._inventory_cache[key, key] = (packages, None)
         finally:
             self._loading = None
+            self._validating_all = False
 
     def _main(self, screen):
         self._screen = screen
@@ -310,37 +312,17 @@ class ManagerUI:
 
     # -- services and caches ----------------------------------------------
 
-    def _status_for(self, config=None):
-        key = "base" if config == self.base_config else "draft"
-        if key not in self._status_cache:
-            try:
-                self._status_cache[key] = (renorm_manager.status_report(self.app, config, deps=self._dependencies()), None)
-            except (OSError, RuntimeError, ValueError, sp.SubprocessError) as error:
-                self._status_cache[key] = (None, str(error))
-        return self._status_cache[key]
+    def _status(self):
+        report, error = self._overview()
+        return (report or {}).get("status"), error
 
     def _overview(self):
         if self._overview_cache is None:
             try:
-                self._overview_cache = (renorm_manager.overview(self.app, deps=self._dependencies()), None)
+                self._overview_cache = (renorm_manager.overview(self.app, self.base_config, deps=self._dependencies()), None)
             except (OSError, RuntimeError, ValueError, sp.SubprocessError) as error:
                 self._overview_cache = (None, str(error))
         return self._overview_cache
-
-    def _availability(self, config=None):
-        config = self.stage if config is None else config
-        key = renorm_manager.canonical(config)
-        if key not in self._availability_cache:
-            report, error = self._status_for(config)
-            if error is not None:
-                self._availability_cache[key] = (None, error)
-            else:
-                try:
-                    self._availability_cache[key] = (
-                        renorm_manager.availability(self.app, config, report=report), None)
-                except (OSError, RuntimeError, ValueError, sp.SubprocessError) as error:
-                    self._availability_cache[key] = (None, str(error))
-        return self._availability_cache[key]
 
     def _inventory(self):
         key = (renorm_manager.canonical(self.stage),
@@ -370,43 +352,6 @@ class ManagerUI:
 
     # -- configuration staging --------------------------------------------
 
-    def _toggle_feature(self, identifier):
-        if self.config_error is not None:
-            return
-        current = bool(self.stage["features"].get(identifier))
-        self.stage["features"][identifier] = not current
-        self._after_edit()
-        name = self.catalog.features[identifier]["name"]
-        self._set_notice(f"{name}: {'disabled' if current else 'enabled'} (staged)")
-
-    def _set_feature(self, identifier, enabled):
-        if self.config_error is not None:
-            return
-        self.stage["features"][identifier] = bool(enabled)
-        self._after_edit()
-
-    def _toggle_language(self, identifier):
-        if self.config_error is not None:
-            return
-        language = self.catalog.languages[identifier]
-        roles = list(language.get("components", {}))
-        enabled = [bool(self.stage["languages"].get(identifier, {}).get(role)) for role in roles]
-        target = not all(enabled)
-        for role in roles:
-            self.stage["languages"][identifier][role] = target
-        self._after_edit()
-        self._set_notice(f"{language['name']}: {'enabled' if target else 'disabled'} (staged)")
-
-    def _toggle_component(self, identifier, role):
-        if self.config_error is not None:
-            return
-        current = bool(self.stage["languages"].get(identifier, {}).get(role))
-        self.stage["languages"][identifier][role] = not current
-        self._after_edit()
-        self._set_notice(
-            f"{self.catalog.languages[identifier]['name']} {role.upper()}: "
-            f"{'disabled' if current else 'enabled'} (staged)")
-
     def _stage_policy(self, name, policy):
         if self.config_error is not None:
             return
@@ -431,7 +376,7 @@ class ManagerUI:
         self._stage_policy(name, target)
 
     def _python_picker(self):
-        report, _error = self._status_for(self.base_config)
+        report, _error = self._status()
         python = (report or {}).get("python") or {}
         effective = python.get("effective") or {}
         items = [("auto", "Auto  ·  " + "  ·  ".join(filter(None, (
@@ -483,6 +428,19 @@ class ManagerUI:
             if report["reminders"]:
                 entries.append({"kind": "text", "role": "hint",
                                 "text": "Choose in Packages. RenormTerm does not switch Providers automatically."})
+            availability = report["availability"]
+            for key, label in (("unavailable", "Unavailable"), ("unchecked", "Not checked")):
+                if availability[key]:
+                    names = []
+                    for item in availability[key]:
+                        group, role = item.split(".", 1)
+                        names.append(self.catalog.features[role]["name"] if group == "feature"
+                                     else self.catalog.languages[group]["name"] + " " + role.upper())
+                    entries.append({"kind": "text", "role": "warning",
+                                    "text": label + ": " + ", ".join(names)})
+            if availability["unavailable"] or availability["unchecked"]:
+                entries.append({"kind": "text", "role": "hint",
+                                "text": "See Packages for tools or renorm settings for switches."})
             source = report["source"]
             deployment = report["deployment"]
             python = report["status"].get("python") or {}
@@ -505,7 +463,8 @@ class ManagerUI:
 
     def _configuration_entries(self):
         entries = [{"kind": "heading", "text": "Configuration"}]
-        entries.append({"kind": "text", "text": str(renorm_config.config_path(self.app))})
+        entries.append({"kind": "text", "text": "renorm settings  ·  Languages, Preview and Integrations"})
+        entries.append({"kind": "text", "role": "hint", "text": str(renorm_config.config_path(self.app))})
         entries.append({"kind": "action", "id": "personal", "label": "Personal configuration",
                         "detail": str(self.app.CONFIG / "editor" / "init.lua"),
                         "payload": {"kind": "action", "action": "personal"}})
@@ -514,72 +473,8 @@ class ManagerUI:
                             "text": "Configuration changed in another session. Press r to reload."})
         return entries
 
-    def _feature_entries(self, section=None):
-        if self.config_error is not None:
-            return [{"kind": "text", "role": "error",
-                     "text": "Configuration unavailable: " + self.config_error}]
-        entries = []
-        if self._loading or self._load_error:
-            availability = None
-            entries.append(self._loading_row())
-        else:
-            availability, error = self._availability(self.stage)
-            if error:
-                entries.append({"kind": "text", "role": "error", "text": error})
-
-        def feature_status(identifier, enabled, role=None):
-            if not enabled:
-                return "Off"
-            key = f"{identifier}.{role}" if role else "feature." + identifier
-            if availability is None or key in availability["unchecked"]:
-                return "Not checked"
-            if role is None:
-                ready = availability["features"].get(identifier)
-            else:
-                ready = availability["components"].get(identifier, {}).get(role)
-            return "Available" if ready else "Unavailable"
-
-        if section in (None, "language"):
-            for identifier, language in self.catalog.languages.items():
-                components = language.get("components", {})
-                values = self.stage["languages"].get(identifier, {})
-                statuses = {role: feature_status(identifier, values.get(role), role)
-                            for role in components}
-                enabled = [status for status in statuses.values() if status != "Off"]
-                state = "off" if not enabled else "on" if len(enabled) == len(components) else "mixed"
-                expanded = identifier in self.expanded_languages
-                arrow = self._glyph("▾", "v") if expanded else self._glyph("▸", ">")
-                status = ("Off" if not enabled else "Not checked" if "Not checked" in enabled
-                          else "Partial" if len(set(enabled)) > 1 else enabled[0])
-                entries.append({"kind": "row", "id": "language:" + identifier,
-                                "payload": {"kind": "language", "id": identifier},
-                                "state": state, "label": arrow + " " + language["name"],
-                                "status": status, "detail": f"{len(enabled)}/{len(components)} on"})
-                if expanded:
-                    for role, tools in components.items():
-                        entries.append({
-                            "kind": "row", "id": f"component:{identifier}:{role}",
-                            "payload": {"kind": "component", "id": identifier, "role": role},
-                            "state": "on" if values.get(role) else "off",
-                            "label": "    " + role.upper(), "status": statuses[role],
-                            "detail": ", ".join(tools),
-                        })
-        for identifier, feature in self.catalog.features.items():
-            if (section not in (None, feature.get("group"))
-                    or not self.catalog.feature_applies(feature, self.platform)):
-                continue
-            value = bool(self.stage["features"].get(identifier))
-            entries.append({
-                "kind": "row", "id": "feature:" + identifier,
-                "payload": {"kind": "feature", "id": identifier},
-                "state": "on" if value else "off", "label": feature["name"],
-                "status": feature_status(identifier, value),
-                "detail": ", ".join(feature.get("tools", [])),
-            })
-        return entries
-
     def _python_record(self):
-        report, _error = self._status_for(self.base_config)
+        report, _error = self._status()
         python = (report or {}).get("python") or {}
         effective = python.get("effective") or {}
         configured = ((self.base_config or {}).get("python")
@@ -626,6 +521,9 @@ class ManagerUI:
         if not records:
             return entries + [{"kind": "text", "role": "hint",
                                "text": "No packages match the current filter."}]
+        if any(record.get("status") == "not-checked" for record in records):
+            entries.append({"kind": "text", "role": "hint",
+                            "text": "Not checked? Maintenance → Validate All includes unused tools."})
         for record in records:
             name = record["name"]
             python = record.get("kind") == "python"
@@ -641,13 +539,22 @@ class ManagerUI:
             })
         return entries
 
+    @staticmethod
+    def _validation_summary(result):
+        issues = result["issues"]
+        text = f"Checked {result['count']} installations"
+        if issues:
+            return text + f" · {len(issues)} issues in Packages: " + ", ".join(sorted(set(issues))), "warning"
+        return text + " · No issues found", "success"
+
     def _maintenance_entries(self):
         target = self._upgrade_input.strip() or "Latest stable GitHub release"
         if self._upgrade_editing is not None:
             target = self._upgrade_editing + self._glyph("▏", "_")
         entries = [{"kind": "heading", "text": "Application Upgrade"}]
-        if self._overview_cache and self._overview_cache[0]:
-            source = self._overview_cache[0]["source"]
+        report = self._overview_cache and self._overview_cache[0]
+        if report:
+            source = report["source"]
             entries.append({"kind": "text", "text": "Active  " + str(source.get("version") or "Unknown")
                             + "  ·  " + str(source.get("summary") or "Unknown")})
         entries.extend([
@@ -657,6 +564,17 @@ class ManagerUI:
              "detail": target, "payload": {"kind": "action", "action": "edit-upgrade-target"}},
             {"kind": "text", "role": "hint",
              "text": "Review runs verified target code. Only use trusted archives."},
+            {"kind": "heading", "text": "Tool checks"},
+            {"kind": "action", "id": "action:validate-all",
+             "label": "Checking all…  Esc Cancel" if self._validating_all else "Validate All",
+             "payload": {"kind": "action", "action": "validate-all"}},
+            {"kind": "text", "role": "hint",
+             "text": "Recheck all Private and Shared installations, including unused copies."},
+        ])
+        if report and report.get("validation"):
+            text, role = self._validation_summary(report["validation"])
+            entries.append({"kind": "text", "text": text, "role": role})
+        entries.extend([
             {"kind": "heading", "text": "Personal Neovim"},
             {"kind": "action", "id": "action:restore-personal", "label": "Restore personal extensions",
              "payload": {"kind": "action", "action": "restore-personal"}},
@@ -698,7 +616,7 @@ class ManagerUI:
         return entries
 
     def _python_detail_entries(self):
-        report, error = self._status_for(self.base_config)
+        report, error = self._status()
         python = (report or {}).get("python") or {}
         effective = python.get("effective") or {}
         configured = (self.base_config or {}).get("python") or {"mode": "auto", "path": None}
@@ -814,7 +732,8 @@ class ManagerUI:
     def _loading_row(self):
         if self._load_error:
             return {"kind": "text", "role": "error", "text": self._load_error + "  ·  r Reload"}
-        return {"kind": "text", "role": "hint", "text": "Loading dependency status..."}
+        text = "Checking all installations…  Esc Cancel" if self._validating_all else "Checking required tools…"
+        return {"kind": "text", "role": "hint", "text": text}
 
     def _entries(self):
         if (self._loading or self._load_error) and (
@@ -824,8 +743,6 @@ class ManagerUI:
             return self._detail_entries()
         if self.page == "overview":
             return self._overview_entries()
-        if self.page == "features":
-            return self._feature_entries(self.tabs[self.page])
         if self.page == "packages":
             return self._package_entries()
         return self._maintenance_entries()
@@ -997,17 +914,12 @@ class ManagerUI:
         return left
 
     def _table_line(self, y, x, width, entry=None, active=False):
-        packages = self.page == "packages"
-        language = not packages and self.tabs["features"] == "language"
         if entry is None:
-            label = "Package" if packages else "Language" if language else "Feature"
-            setting = "Provider" if packages else "Default" if language else "Setting"
-            status = "Readiness" if language else "Status"
-            detail = "Version" if packages else "Components / tools" if language else "Dependencies"
+            label, setting, status, detail = "Package", "Provider", "Status", "Version"
             role = status_role = detail_role = "title"
         else:
             label = entry["label"]
-            setting = entry["provider"] if packages else entry["state"].title()
+            setting = entry["provider"]
             status, detail = entry["status"], entry["detail"]
             role, detail_role = "body", "hint"
             status_role = entry.get("role") or {
@@ -1015,7 +927,7 @@ class ManagerUI:
                 "Unavailable": "warning", "Partial": "warning",
             }.get(status, "hint")
         # Reserve the key columns. Small terminals show the last column below the list.
-        setting_width = 10 if packages else 9
+        setting_width = 10
         status_width = 14
         if width < 38:
             setting_width = 0
@@ -1046,21 +958,14 @@ class ManagerUI:
         if self.mode == "detail":
             return "↑↓ Move   Enter Select   Esc Back"
         if self.menu_focus:
-            return "↑↓ / 1–4 Preview   Enter or click Open"
+            return "↑↓ / 1–3 Preview   Enter or click Open"
         if self.page == "overview":
             return "↑↓ Scroll   Enter Personal configuration   Esc Menu"
         if self.page == "maintenance":
             return "↑↓ Move   Enter Select   Space Toggle item   Esc Menu"
         if width < 67:
-            actions = "Enter Open  / Find" if self.page == "packages" else "Space Toggle"
-            return "←→ Tabs  " + actions + "  Esc Menu"
-        if self.page == "packages":
-            actions = "Enter Details  Space Provider  / Search"
-        elif self.tabs["features"] == "language":
-            actions = "Enter Expand  Space Toggle"
-        else:
-            actions = "Enter/Space Toggle"
-        return "↑↓ Move  ←→ Tabs  " + actions + "  Esc Menu"
+            return "←→ Tabs  Enter Open  / Find  Esc Menu"
+        return "↑↓ Move  ←→ Tabs  Enter Details  Space Provider  / Search  Esc Menu"
 
     def _draw(self):
         if self._screen is None:
@@ -1211,6 +1116,10 @@ class ManagerUI:
             return self._handle_text(key)
         if key in ("q", "Q"):
             return self._quit_flow()
+        if self._validating_all and key in ("\x1b", ESCAPE):
+            self._cancel_load()
+            self._set_notice("Full check cancelled. Completed checks are kept.")
+            return False
         if key in ("\x1b", ESCAPE):
             if self.mode == "detail":
                 self.mode = "main"
@@ -1219,7 +1128,7 @@ class ManagerUI:
             self.menu_focus = True
             return False
         if self.mode == "main":
-            if isinstance(key, str) and key in ("1", "2", "3", "4"):
+            if isinstance(key, str) and key in ("1", "2", "3"):
                 self.page = PAGES[int(key) - 1][0]
                 self.menu_focus = True
                 return False
@@ -1395,7 +1304,7 @@ class ManagerUI:
         if self._dirty():
             choice = self._prompt.confirm(
                 "Discard staged configuration changes?", [("cancel", "Cancel"), ("discard", "Discard")],
-                default="cancel", dangerous=True)
+                default="cancel", dangerous=("discard",))
             if choice != "discard":
                 return False
         return True
@@ -1407,12 +1316,6 @@ class ManagerUI:
         kind = payload.get("kind")
         if kind == "clean-item":
             self._toggle_entry(entry)
-        elif kind == "feature":
-            self._toggle_feature(payload["id"])
-        elif kind == "language":
-            self.expanded_languages ^= {payload["id"]}
-        elif kind == "component":
-            self._toggle_component(payload["id"], payload["role"])
         elif kind == "package":
             self.detail = {"kind": "package", "name": payload["name"]}
             self.mode = "detail"
@@ -1431,13 +1334,7 @@ class ManagerUI:
     def _toggle_entry(self, entry):
         payload = entry.get("payload") or {}
         kind = payload.get("kind")
-        if kind == "feature":
-            self._toggle_feature(payload["id"])
-        elif kind == "language":
-            self._toggle_language(payload["id"])
-        elif kind == "component":
-            self._toggle_component(payload["id"], payload["role"])
-        elif kind == "package":
+        if kind == "package":
             self._cycle_policy(payload["name"])
         elif kind == "python":
             self.detail = {"kind": "python"}
@@ -1457,6 +1354,22 @@ class ManagerUI:
         action = payload.get("action")
         if action == "personal":
             self._set_notice(renorm_settings_ui.personal_configuration(self.app, self._prompt))
+        elif action == "validate-all":
+            if self._validating_all:
+                return
+            if self.config_error:
+                self._set_notice(self.config_error, "warning")
+                return
+            if self._prompt.confirm("Run checks on all installed tools, including unused copies?",
+                                    [("validate", "Validate All"), ("cancel", "Cancel")],
+                                    default="cancel", dangerous=()) != "validate":
+                return
+            self._invalidate_display()
+            self._cancelled = Event()
+            self._validating_all = True
+            self._loading = self._worker.submit(renorm_manager.load_display, self.app,
+                                                self.base_config, self._cancelled, validate_all=True)
+            self._set_notice("Checking all installations…  Esc Cancel")
         elif action == "restore-personal":
             self._set_notice(renorm_settings_ui.restore_personal(self.app, self._prompt))
         elif action == "back":
@@ -1510,12 +1423,6 @@ class ManagerUI:
         lines = []
         changes = plan.get("changes") or {}
         lines.append(("section", "Configuration changes"))
-        for item in changes.get("features") or []:
-            lines.append(("success" if item["enabled"] else "warning",
-                          ("+ " if item["enabled"] else "- ") + item["name"]))
-        for item in changes.get("components") or []:
-            lines.append(("success" if item["enabled"] else "warning",
-                          ("+ " if item["enabled"] else "- ") + item["name"]))
         for item in changes.get("providers") or []:
             lines.append(("body",
                           f"{item['name']}: {str(item['before']).title()} -> "
@@ -1526,8 +1433,7 @@ class ManagerUI:
             lines.append(("body", "Python: " + str(before.get("mode", "auto")).title()
                           + " -> " + str(after.get("mode", "auto")).title()
                           + ((" " + str(after.get("path"))) if after.get("path") else "")))
-        if not any((changes.get("features"), changes.get("components"),
-                    changes.get("providers"), python_change)):
+        if not changes.get("providers") and not python_change:
             lines.append(("hint", "No configuration changes are staged."))
         warnings = plan.get("warnings") or []
         if warnings:
@@ -1758,18 +1664,20 @@ class ManagerUI:
             ("section", "Navigation"),
             ("body", "↑↓ Enter  choose a page, Esc returns to the menu"),
             ("body", "←→ / Tab  switch tabs within a page"),
-            ("body", "Click     open a page, tab or package, expand a language or toggle a feature"),
-            ("body", "1–4       preview a page, Enter or click to open"),
+            ("body", "Click     open a page, tab or package"),
+            ("body", "1–3       preview a page, Enter or click to open"),
             ("body", "↑↓ / j k  move selection; PgUp/PgDn scroll; Home/End jump"),
-            ("body", "Enter     expand a language, activate or open the selected row"),
-            ("body", "Space     toggle feature/component or cycle staged Provider"),
+            ("body", "Enter     activate or open the selected row"),
+            ("body", "Space     cycle staged Provider or select cleanup items"),
             ("body", "Esc       return from details or cancel an operation"),
             ("body", "/         filter Packages by name, Provider or status"),
             ("body", "a         review and apply staged configuration changes"),
             ("body", "r         reload configuration and dependency state"),
             ("body", "?         show this help; q quits"),
-            ("section", "Language support"),
-            ("body", "Packages lists installations. Features controls built-in defaults and shows tool readiness."),
+            ("section", "Tool checks and built-in switches"),
+            ("body", "On open and reload, required tools are checked if needed."),
+            ("body", "Maintenance → Validate All rechecks every installed copy, including unused tools."),
+            ("body", "Use renorm settings for Languages, Preview and Integrations."),
             ("body", "Personal tools.lua can change which servers run. Use :checkhealth vim.lsp in the file to check."),
             ("section", "Standalone Manager"),
             ("body", "Manager runs only from `renorm manage`. It does not require a workspace, "

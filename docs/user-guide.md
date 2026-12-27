@@ -201,7 +201,7 @@ ODT, EPUB and XLSX follow Preview Settings. PDFs and images open in their
 optional viewer when the corresponding feature is enabled. Markdown preview is
 part of the core workspace. Enable **PDF Preview**, **Image Preview**,
 **Typst Static Preview**, **Typst Live Preview** and **Extended Document
-Preview** independently in Manager; one feature never enables another.
+Preview** independently in **Settings → Preview**.
 
 | Shortcut | Behavior |
 | --- | --- |
@@ -313,8 +313,8 @@ If a position has no mapping, click another position immediately. Rapid
 clicks can produce a late jump. See [Troubleshooting](troubleshooting.md#a-document-preview-fails).
 
 Use `c c`, `:IdeCompile [file]` or the tree context menu to compile a Typst
-document with the Typst CLI. Enable the **Compiler** component under Typst in
-Language Support. Compilation is independent of every preview feature and does
+document with the Typst CLI. Enable the **Compiler** component in
+**Settings → Languages → Typst**. Compilation is independent of every preview feature and does
 not require Tinymist, TermPDF or Pandoc. The PDF is written beside the source
 with the same name. If the source buffer has unsaved changes, RenormTerm offers
 **Save and Compile** or **Cancel**. RenormTerm asks before replacing an existing
@@ -420,9 +420,8 @@ configuration.
 | Page | Purpose |
 | --- | --- |
 | Overview | Installation, Python runtime and derived attention reminders |
-| Features | Enable or disable features and language components independently |
 | Packages | Inspect configured Providers, observed installations, versions and availability |
-| Maintenance | Installation details, preserved transaction evidence, personal restore, Clean Up and Application Upgrade |
+| Maintenance | Validate All, personal restore, Clean Up and Application Upgrade |
 
 **Overview** shows deployment information, the effective Python runtime and
 maintenance fallback warnings. Its switch reminder appears only when the
@@ -430,11 +429,19 @@ configured Provider is unavailable and the other Provider is independently
 verified compatible; it never switches Providers automatically. When both
 Providers are unavailable there is no reminder claiming a usable alternative.
 
-**Features** groups Language Support, Preview & Docs and Integrations. Enter
-expands a language. Space toggles a feature, language or component. **Default**
-shows your built-in language preference. **Readiness** reports whether its
-required tools are usable. Your personal Lua can change which server runs.
-Open a source file and use `:checkhealth vim.lsp` to see the actual clients.
+Overview lists enabled built-in features or language components that are
+unavailable or still need a check. Change their switches in [Settings](#settings).
+Opening Manager and pressing `r` automatically check required tools that lack
+a reusable result for the current environment. **Not checked** means the check
+is incomplete. An unused installation may stay in that state. **Uninstalled**
+means the selected provider has no installation.
+
+Choose **Maintenance → Validate All** and confirm to run compatibility checks
+again on every discovered Private and Shared installation in Packages. This
+includes additional copies on PATH and tools for disabled features. Esc stops
+further checks after the current probe. Completed checks are kept. Inspect any
+reported issues in Packages. A problem with an unused copy can coexist with a
+working selected tool. Checks leave packages, providers and switches unchanged.
 
 To [move your editor to another machine](installation.md#moving-your-editor-to-another-machine),
 open **Maintenance → Restore personal extensions**. Review plugins and personal
@@ -486,15 +493,13 @@ instead of hot-switching in the old process. Failures keep the existing error
 page and reload real records. The temporary verification source is removed when
 review ends or Manager exits.
 
-Configuration changes are drafts until reviewed. Press `a` to review the
-complete change summary: Features, language components, Provider changes and
-Python selection. Changing a Provider to an unavailable Core target shows a red
+Manager stages Provider and Python selections. Press `a` to review them. Changing a Provider to an unavailable Core target shows a red
 warning that new workspaces may not start; an unavailable Optional target shows
 a yellow warning that dependent features will be unavailable. Both are shown
 even when both Providers are unavailable, and explicit confirmation still saves
 the complete configuration only. Each draft keeps the configuration snapshot captured when it was loaded; review
 and apply compare that snapshot with the file on disk and reject a stale draft
-with `ConfigChanged` if another Manager saved first. Press `r` to refresh from
+with `ConfigChanged` if another Manager or Settings saved first. Press `r` to refresh from
 disk: the snapshot is compared with the edit baseline, an unchanged file keeps
 the pending draft, and a changed file discards the stale draft and adopts the
 new disk configuration with a clean review baseline. A refresh failure keeps
@@ -505,22 +510,25 @@ validation, and rejects stale drafts from another review. No packages are
 installed, repaired, removed or switched by a configuration save. Repeating the
 same values is a no-op.
 
-Keys: `1`–`4` open Overview, Features, Packages and Maintenance; Up/Down or
-`j`/`k` move; PgUp/PgDn/Home/End scroll; Enter opens or activates; Space
-toggles a feature/component or cycles a staged Provider; `/` filters Packages;
-`a` reviews staged configuration changes; in a package detail choose an
-Operation entry and press Enter to review it; in Maintenance choose Clean Up,
-Restore personal extensions or Application Upgrade; `r` refreshes configuration and dependency state; `?` shows
-help; Esc returns or cancels; `q` quits. While editing the Upgrade target,
+Use `1`–`3` to preview Overview, Packages and Maintenance. Enter or click to
+open a page. Up/Down or `j`/`k` move, PgUp/PgDn/Home/End scroll. In Packages,
+Space cycles the staged Provider, `/` filters the list and Enter opens details.
+Press `a` to review your draft, `r` to reload, `?` for help, Esc to return or
+cancel and `q` to quit. While editing the Upgrade target,
 Enter/Esc finishes editing and printable text (including Unicode clusters)
 edits the target.
 
 ## Settings
 
-Open `renorm settings` or use workspace shortcut `,`. Appearance, Editor,
-Preview and Workspace settings are available inside and outside workspaces.
-Inside a workspace Settings opens in a floating pane. Stored preferences live in
-`${XDG_CONFIG_HOME:-$HOME/.config}/renormterm/settings.json`.
+Open `renorm settings` or use workspace shortcut `,` for a floating pane.
+Preferences live in `${XDG_CONFIG_HOME:-$HOME/.config}/renormterm/settings.json`.
+
+Built-in switches use the existing `config.json` next to that file. To change
+these switches, close all workspaces and persistent terminals, then run
+`renorm settings`. Changes save immediately and take effect on the next start.
+**On** enables a feature once its tools are available. See **Manager → Overview**
+for problems and **Packages** for installation choices. Changing a switch
+leaves packages, providers and your personal Lua untouched.
 
 - **Appearance** sets the global Theme (Dark or Light). Theme is a saved
   preference and takes effect when a workspace is reopened; detaching and
@@ -531,20 +539,26 @@ Inside a workspace Settings opens in a floating pane. Stored preferences live in
   promotes any open temporary tab. Reopen the file tree to apply Follow
   current file (off), Show hidden files (off) and Show gitignored files
   (on). Temporary tree toggles leave these defaults and searches unchanged.
-- **Preview** sets default preview methods per format and Typst live-preview
-  refresh (`On change` or `On save`). Restore all defaults resets stored
-  settings after confirmation.
+- **Preview** starts with independent viewer switches, followed by default
+  methods per format and Typst live-preview refresh (`On change` or `On save`).
 - **Workspace** sets the global prefix for the next connection. Choose
   Ctrl-r, Ctrl-g, Ctrl-b or F8. Other clients keep their own keys. Choosing
   F8 frees Ctrl-r for redo, Insert-mode registers and shell history.
   Shortcut hint delay controls both Space and workspace menus. Choose
   0, 250 (default), 500 or 1000 ms. Commands run immediately. Restart the
   workspace to apply a new delay. Reconnecting keeps the current delay.
+- **Languages** groups the built-in language server (LSP), formatter, linter
+  and compiler switches. Enter or click to expand a language. Space on the
+  heading toggles the group. Mixed means only some components are on. Space
+  on a mixed group turns them all on. Personal Lua may change which servers
+  run. Use `:checkhealth vim.lsp` in a source file to see actual clients.
+- **Integrations** controls persistent terminals, Git and GitHub.
 
-Use Up/Down, Enter, Left/Right or Space to change values, `1`–`4` for
-sections, `r` to reset the current setting, `R` to open reset choices for the
-current setting, section or all settings, Esc to return to navigation, and `q`
-to close.
+Use `1`–`6` to choose a section, Up/Down to select a row, and Left/Right or
+Space to change values. Press `r` to reset the current row or `R` for reset
+choices. Section resets affect only the selected type of setting. Resetting
+all preferences preserves built-in switches. Esc returns to navigation and
+`q` closes Settings.
 
 **Editor → Personal configuration** opens your own Neovim `init.lua` or its
 directory. You can also press Enter on the Manager Overview page. Inside a

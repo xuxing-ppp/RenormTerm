@@ -603,7 +603,9 @@ revision, so restarting does not repeat expensive checks. `renorm manage doctor`
 diagnoses the deployment, configured Providers, Python runtime and preserved
 transaction evidence; `renorm manage doctor --full` performs isolated
 functional checks and `--recheck` bypasses reusable probe results. Transient
-probe failures are not cached as stable incompatibilities. Standalone Manager
+probe failures are not cached as stable incompatibilities. Manager fills missing
+checks for required tools on open and reload. **Maintenance → Validate All**
+rechecks all discovered copies in Packages, including unused tools. Standalone Manager
 and read-only queries derive their results from the shared resolver and
 maintenance services without creating or changing an execution plan; opening
 Manager requires no Core, optional tool or workspace dependency. Unavailable
@@ -837,7 +839,7 @@ into your own directory, reopen and use the restore commands.
 5. Reopen your workspace. In a source file run `:checkhealth vim.lsp` to
    check language services. Restoring your repository leaves local Settings intact.
 
-Use **Features → Language Support** for built-in language choices and
+Use **Settings → Languages** for built-in language choices and
 **Packages** to select Private or Shared and review installations.
 The starter still uses `managed = true` for tools supplied through Manager.
 Those entries follow Manager's verified bindings and enabled components.

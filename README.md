@@ -161,22 +161,20 @@ Manager is a standalone terminal maintenance tool. Open it in any terminal with
 `renorm manage`; it does not require a workspace, Zellij, tmux, Neovim, Git,
 Node or any optional Core dependency.
 
-Use ↑/↓ or 1–4 to preview a page. Press Enter or click to open it.
-Inside Features and Packages, use ←/→ or Tab to switch sections.
-Esc returns to the menu.
-In Language Support, Enter expands a language and Space toggles the selected
-language or component. You can browse sections and edit feature preferences
-while dependency status loads in the background. Press `r` to
-reload. If a tool shows **Not checked**, run `renorm manage doctor` in a
-terminal to validate it, then reload.
+Use ↑/↓ or `1`–`3` to preview **Overview**, **Packages** and **Maintenance**.
+Press Enter or click to open a page. In Packages use ←/→ or Tab to switch
+sections. Esc returns to the menu.
 
-Its Overview, Features, Packages and Maintenance pages show installation
-status, configure features, language components and explicit Providers, and
-review maintenance operations. Missing optional tools only mark the affected
-feature or package unavailable. Overview suggests a provider change when the
-configured provider is unavailable and the alternative is verified.
-Configuration changes are staged and reviewed
-before saving; package details provide Install, Repair and Uninstall, while
+Opening Manager or pressing `r` checks required tools in the background,
+reusing valid results. **Not checked** means there is no current result.
+Choose **Maintenance → Validate All** to recheck every discovered installation,
+including unused tools and additional copies. Checking leaves your choice of
+tools and installed software unchanged.
+
+Overview lists problems with enabled features and suggests a provider change
+when the configured provider is unavailable and the alternative is verified.
+Provider and Python changes are staged and reviewed
+before saving. Package details provide Install, Repair and Uninstall, while
 Maintenance offers upgrades, cleanup and **Restore personal extensions**. Choose **Review upgrade**
 to download and verify the latest stable GitHub release, or edit **Target** to
 choose a version or local archive. **Use only trusted archives.** Even preview
@@ -193,14 +191,18 @@ Each managed package has exactly one configured provider:
 
 Runtime execution uses only the configured provider. There is no automatic
 cross-provider fallback. Optional features can remain enabled even when their
-dependencies are unavailable. Review and apply provider and feature changes
-explicitly. For ordinary Private language tools, a new installation takes
+dependencies are unavailable. For ordinary Private language tools, a new installation takes
 the current Mason registry version. Repair reuses the recorded version.
 Tinymist stays pinned for Typst preview and navigation.
 
 Open Settings with `renorm settings` or the workspace shortcut `,` to configure
-appearance, editor, preview and workspace preferences. Use `1`–`4` to switch
-sections. Reopen the tree for file tree defaults, reconnect for the workspace
+preferences. Close workspaces and persistent terminals before changing built-in
+switches with `renorm settings`. Use **3 Preview** for viewers, **5 Languages**
+for per-language controls and **6 Integrations** for Git, GitHub and persistent
+terminals. Enter expands a language. Space toggles a language or one component.
+Changes save immediately for the next workspace and leave packages untouched.
+
+Reopen the tree for file tree defaults, reconnect for the workspace
 prefix, and restart the workspace for theme and shortcut hint delay changes.
 Open **Editor → Personal configuration** for a commented
 [personal Neovim configuration](docs/installation.md#editor-configuration-layers).

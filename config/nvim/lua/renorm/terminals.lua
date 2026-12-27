@@ -591,7 +591,7 @@ function M.select(id, remote)
   local buf = terminal_buffers[id]
   if not buf or not api.nvim_buf_is_valid(buf) then return 0 end
   if records[id] and records[id].available == false then
-    vim.notify("Persistent terminals require tmux. Enable Persistent Terminals in RenormTerm Manager.",
+    vim.notify("Check Persistent Terminals in Settings → Integrations and tmux in Manager → Packages.",
       vim.log.levels.WARN)
     return 0
   end

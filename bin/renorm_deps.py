@@ -518,7 +518,7 @@ class Dependencies:
                                    renorm_validation.cached_candidate, self, name, path)
             if result is None:
                 result = {"ok": False, "version": "unavailable",
-                          "error": "compatibility has not been checked. Run renorm manage doctor and reload",
+                          "error": "compatibility has not been checked. Use Manager → Maintenance → Validate All",
                           "cached": False, "unverified": True}
         return result
 

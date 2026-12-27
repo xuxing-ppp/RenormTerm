@@ -1,10 +1,11 @@
 """RenormTerm Settings presentation.
 
-The store, validation and writes live in ``renorm_settings``. This module only
-draws the fixed settings page and keeps the originating workspace in sync when
+Preferences use renorm_settings. Built-in switches use the shared configuration service.
+This module draws the settings page and keeps the originating workspace in sync when
 an already-running editor can apply a setting immediately.
 """
 
+from copy import deepcopy
 import curses
 from contextlib import contextmanager
 import fcntl
@@ -18,6 +19,7 @@ import subprocess as sp
 import sys
 import time
 
+import renorm_config
 import renorm_display
 import renorm_prompt
 import renorm_settings
@@ -27,7 +29,11 @@ import renorm_title
 SETTINGS_TITLE = "RenormTerm Settings"
 SETTINGS_ARGUMENT = "_settings"
 SECTIONS = (("appearance", "Appearance"), ("editor", "Editor"), ("preview", "Preview"),
-            ("workspace", "Workspace"))
+            ("workspace", "Workspace"), ("languages", "Languages"),
+            ("integrations", "Integrations"))
+COMPONENT_LABELS = {"lsp": "Language server (LSP)", "formatter": "Formatter",
+                    "linter": "Linter", "compiler": "Compiler"}
+SWITCH_KINDS = ("feature", "language", "component")
 MODE_LABELS = {"pdf": "PDF", "live": "Live PDF", "markdown": "Markdown", "disabled": "Disabled"}
 REFRESH_VALUES = (("change", "On change"), ("save", "On save"))
 THEME_NOTICE = "Theme saved. Close and reopen the workspace to apply."
@@ -131,6 +137,9 @@ class SettingsUI:
         self.notice = ""
         self.notice_role = "hint"
         self.hits = []
+        self.expanded_languages = set()
+        self.builtins = renorm_config.Catalog(self.root)
+        self._load_switches()
         self.data = {}
         self.status = "missing"
         self.catalog = {}
@@ -140,6 +149,84 @@ class SettingsUI:
         except (OSError, RuntimeError, ValueError, ImportError):
             self.migration = "failed"
         self.reload()
+
+    def _load_switches(self):
+        try:
+            self.switches, _, self.snapshot = renorm_config.load_snapshot(self.app, self.builtins)
+            self.switch_error = ""
+        except (OSError, RuntimeError, ValueError) as error:
+            self.switches = self.snapshot = None
+            self.switch_error = str(error)
+
+    def _switch_rows(self, section):
+        if self.switch_error:
+            return []
+
+        def switch(kind, key, label, value, note, role=None):
+            return {"kind": kind, "key": key, "role": role, "label": label,
+                    "value": value, "note": note, "readonly": False,
+                    "options": [("on", "On"), ("off", "Off")]}
+
+        rows = []
+        if section == "languages":
+            for key, language in self.builtins.languages.items():
+                values = self.switches["languages"][key]
+                count = sum(values.values())
+                state = "off" if not count else "on" if count == len(values) else "mixed"
+                expanded = key in self.expanded_languages
+                rows.append(switch("language", key, ("▾ " if expanded else "▸ ") + language["name"],
+                                   state, f"{count}/{len(values)} on"))
+                if expanded:
+                    for role, tools in language["components"].items():
+                        note = ", ".join(tools)
+                        required = self.builtins.component_requires(key, role)
+                        if required:
+                            note += " · Needs " + ", ".join(item.upper() for item in required)
+                        label = COMPONENT_LABELS.get(role, role.title())
+                        rows.append(switch("component", key, "    " + label,
+                                           "on" if values[role] else "off", note, role))
+        else:
+            platform = "darwin" if self.app.host.DARWIN else "linux"
+            for key, feature in self.builtins.features.items():
+                if feature["group"] != section or not self.builtins.feature_applies(feature, platform):
+                    continue
+                note = ("Built in" if platform in feature.get("builtin", [])
+                        else ", ".join(feature["tools"]))
+                for required in feature.get("requires", []):
+                    note += " · Needs " + self.builtins.features[required]["name"]
+                rows.append(switch("feature", key, feature["name"],
+                                   "on" if self.switches["features"][key] else "off", note))
+        return rows
+
+    def _save_switches(self, rows, value=None):
+        import renorm_manager
+
+        if self.session:
+            self.notice = "Close workspaces and persistent terminals, then run renorm settings."
+            self.notice_role = "warning"
+            return
+        config = deepcopy(self.switches)
+        defaults = self.builtins.default_config() if value is None else None
+        for row in rows:
+            key = row["key"]
+            if row["kind"] == "feature":
+                config["features"][key] = defaults["features"][key] if defaults else value == "on"
+            else:
+                values = config["languages"][key]
+                roles = [row["role"]] if row["role"] else values
+                for role in roles:
+                    values[role] = defaults["languages"][key][role] if defaults else value == "on"
+        try:
+            renorm_manager.save_configuration(self.app, config, base_snapshot=self.snapshot)
+        except renorm_manager.ConfigChanged:
+            self.notice = "Changed elsewhere. Reloaded switches. Try again."
+            self.notice_role = "warning"
+        except (OSError, RuntimeError, ValueError) as error:
+            self.notice = str(error)
+            self.notice_role = "warning"
+        else:
+            self._report("Saved · Check tools in Manager → Packages")
+        self._load_switches()
 
     def reload(self):
         self.data, self.status = renorm_settings.read(self.config, self.root)
@@ -202,7 +289,10 @@ class SettingsUI:
                            for v in renorm_settings.BY_KEY[key]["values"]]
                 rows.append({"kind": key, "key": key, "label": label, "options": options,
                              "value": self.data.get(key, self.defaults[key]), "readonly": False, "note": note})
+        elif section in ("languages", "integrations"):
+            return self._switch_rows(section)
         else:
+            rows.extend(self._switch_rows(section))
             for ext in sorted(self.catalog):
                 entry = self.catalog[ext]
                 value = self.data.get("preview_defaults", {}).get(ext, entry["default"])
@@ -238,13 +328,16 @@ class SettingsUI:
             return
         values = [value for value, _ in row["options"]]
         index = self._value_index(row)
-        value = values[(index + step) % len(values)]
+        value = "on" if row["value"] == "mixed" else values[(index + step) % len(values)]
         self._save(row, value)
 
     def _save(self, row, value):
         self.notice = ""
         self.notice_role = "hint"
         kind = row["kind"]
+        if kind in SWITCH_KINDS:
+            self._save_switches([row], value)
+            return
         try:
             if kind == "typst_save_only":
                 renorm_settings.set_value(self.config, self.root,
@@ -311,6 +404,9 @@ class SettingsUI:
         if not rows:
             return
         row = rows[min(self.row, len(rows) - 1)]
+        if row["kind"] in SWITCH_KINDS:
+            self._save_switches([row])
+            return
         if row["kind"] == "personal":
             return
         if row["readonly"]:
@@ -339,6 +435,10 @@ class SettingsUI:
         if self.read_only():
             return
         section = SECTIONS[self.section][0]
+        rows = self.rows()
+        if rows and rows[self.row]["kind"] in SWITCH_KINDS:
+            self._save_switches([r for r in rows if r["kind"] in ("language", "feature")])
+            return
         try:
             renorm_settings.reset_section(self.config, self.root, section)
         except (OSError, renorm_settings.SettingsError) as error:
@@ -369,7 +469,7 @@ class SettingsUI:
             return
         self.reload()
         problems = self._post_write(icons=True, file_tabs=True)
-        notice = THEME_NOTICE if self.theme() != theme_before else "All settings reset"
+        notice = THEME_NOTICE if self.theme() != theme_before else "All preferences reset"
         self._report(notice, problems=problems)
 
     def _reset_dialog(self):
@@ -388,11 +488,17 @@ class SettingsUI:
             if choice == "confirm":
                 self._reset_all()
             return
+        rows = self.rows()
+        if not rows:
+            return
+        switches = rows[self.row]["kind"] in SWITCH_KINDS
+        choices = [("current", "Current setting"),
+                   ("section", "Section switches" if switches else "Section preferences")]
+        if not switches:
+            choices.append(("all", "All preferences"))
         choice = self.prompt.confirm(
-            "Reset stored settings",
-            [("current", "Current setting"), ("section", "Current section"),
-             ("all", "All settings")],
-            "current", ("all",))
+            "Reset built-in switches" if switches else "Reset preferences (keeps built-in switches)",
+            choices, "current", ("all",))
         if choice == "current":
             self._reset_current()
         elif choice == "section":
@@ -402,17 +508,16 @@ class SettingsUI:
 
     def _handle(self, key):
         rows = self.rows()
+        if key != curses.KEY_RESIZE:
+            self.notice = ""
         if key in ("q", "Q"):
             return True
         if key in ("\x1b", "\x03", renorm_prompt.ESCAPE):
             if self.focus == "content":
                 self.focus = "nav"
             return False
-        if key in ("1", "2", "3", "4"):
-            self.section = int(key) - 1
-            self.row = 0
-            self.offset = 0
-            self.focus = "content"
+        if key in ("1", "2", "3", "4", "5", "6"):
+            self._select_section(int(key) - 1)
             return False
         if key == "\t":
             if self.focus == "content":
@@ -423,8 +528,8 @@ class SettingsUI:
         if key in ("\n", "\r", curses.KEY_ENTER):
             if self.focus == "nav":
                 self.focus = "content"
-            elif rows and rows[self.row]["kind"] == "personal":
-                self._open_personal()
+            elif rows:
+                self._select_row(self.row)
             return False
         if key == " ":
             if self.focus == "content" and rows:
@@ -498,8 +603,10 @@ class SettingsUI:
         if narrow:
             x = 2
             for index, (_, name) in enumerate(SECTIONS):
-                text = f"{index + 1} {name}" if width >= 53 else f"{index + 1} {name[:4]}"
                 active = index == self.section
+                text = f"{index + 1} {name[:4]}" if width >= 55 else str(index + 1)
+                if active and 37 <= width < 55:
+                    text += " " + name
                 role = "selected" if active and self.focus == "nav" else (
                     "title" if active else "hint")
                 prompt.put(y, x, text, role)
@@ -513,7 +620,7 @@ class SettingsUI:
                 active = index == self.section
                 role = "selected" if active and self.focus == "nav" else (
                     "title" if active else "body")
-                prompt.put(y + index, 2, ("› " if active else "  ") + name, role)
+                prompt.put(y + index, 2, ("› " if active else "  ") + f"{index + 1} {name}", role)
                 self.hits.append((y + index, y + index + 1, 2, 2 + nav_width,
                                   lambda _x, index=index: self._select_section(index)))
             content_x = nav_width + 2
@@ -526,6 +633,16 @@ class SettingsUI:
             title += " › " + ("Preview defaults" if rows[selected]["kind"] == "preview"
                               else rows[selected]["label"])
         prompt.put(y, content_x, renorm_display.clip(title, width - content_x - 2), "title")
+        if self.switch_error and SECTIONS[self.section][0] in ("languages", "integrations", "preview"):
+            prompt.put(y + 1, content_x, renorm_display.clip("Switches unavailable: " + self.switch_error,
+                       width - content_x - 2), "warning")
+        elif rows and rows[selected]["kind"] in SWITCH_KINDS:
+            hint = ("Enter Expand/collapse · Space Toggle all" if rows[selected]["kind"] == "language"
+                    else "Built-in switch · Tools in Manager → Packages")
+            if self.session:
+                hint = ("View only · Enter Expand/collapse" if rows[selected]["kind"] == "language"
+                        else "View only · Close workspaces to change switches")
+            prompt.put(y + 1, content_x, renorm_display.clip(hint, width - content_x - 2), "hint")
         y += 2
         bottom = height - 3
         # Reserve one line for choices only while the content has focus.
@@ -543,18 +660,18 @@ class SettingsUI:
             focused = active and self.focus == "content"
             role = "selected" if focused else "body"
             mark = "› " if focused else "  "
-            value = next(label for value, label in row["options"] if value == row["value"])
+            value = next((label for value, label in row["options"] if value == row["value"]), "Mixed")
             note = row.get("note", "")
             prefix = mark + row["label"]
             suffix = value + (("  ·  " + note) if note else "")
             room = max(1, width - content_x - 4)
-            left = renorm_display.clip(prefix, room)
+            left = renorm_display.clip(prefix, max(1, room - len(value) - 2))
             gap = max(2, room - renorm_display.display_width(left)
                       - renorm_display.display_width(suffix))
             prompt.put(y, content_x, left, role)
             prompt.put(y, content_x + renorm_display.display_width(left) + gap,
                        renorm_display.clip(suffix, max(1, room - renorm_display.display_width(left) - gap)),
-                       role if not note else "hint")
+                       role if focused or not note else "hint")
             self.hits.append((y, y + 1, content_x, width - 2,
                               lambda _x, index=index: self._select_row(index)))
             y += 1
@@ -587,16 +704,18 @@ class SettingsUI:
                                       else "R Reset all") + "  Esc Nav  q" if narrow
                      else "Read-only  " + ("Reset all unavailable" if self.status == "newer"
                                            else "R Reset all") + "  Esc Nav  q Close")
+        elif self.session and rows and rows[selected]["kind"] in SWITCH_KINDS:
+            hints = "Close workspaces and run renorm settings to edit"
         else:
             hints = ("↑↓ Move  Space Change  r  R  Esc Nav  q" if narrow
                      else "↑↓ Move   ←→/Space Change   r Reset   R Reset…   Esc Nav   q Close")
         available = width - 4
         if self.notice:
-            available = max(8, width - renorm_display.display_width(self.notice) - 4)
+            available = max(0, width - renorm_display.display_width(self.notice) - 6)
         prompt.put(height - 2, 2, renorm_display.clip(hints, available), "hint")
         if self.notice:
             prompt.put(height - 2, max(2, width - renorm_display.display_width(self.notice) - 2),
-                       self.notice, self.notice_role)
+                       renorm_display.clip(self.notice, width - 4), self.notice_role)
         if self.migration == "failed":
             prompt.put(height - 3, 2, "Legacy settings could not be migrated; Settings is read-only.",
                        "warning")
@@ -615,7 +734,10 @@ class SettingsUI:
     def _select_row(self, index):
         self.row = index
         self.focus = "content"
-        if self.rows()[index]["kind"] == "personal":
+        row = self.rows()[index]
+        if row["kind"] == "language":
+            self.expanded_languages ^= {row["key"]}
+        elif row["kind"] == "personal":
             self._open_personal()
 
     def _mouse_value(self, row, value):
