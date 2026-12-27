@@ -521,7 +521,14 @@ class ManagerTests(unittest.TestCase):
             _, report, _ = renorm_manager.load_display(self.app, self.config, event, validate_all=True)
             self.assertCountEqual([call.args[1] for call in check.call_args_list],
                                   [first, other, private, unused])
-            self.assertEqual(report["validation"], {"count": 4, "issues": ["typst"]})
+            self.assertEqual(report["validation"], {"count": 4, "issues": [
+                {"name": "typst", "path": str(other), "error": "broken", "provider_ok": True}]})
+            ui = renorm_manager_ui.ManagerUI(self.app)
+            ui._overview_cache = (report, None)
+            detail = next(row["text"] for row in ui._maintenance_entries()
+                          if str(other) in row.get("text", ""))
+            self.assertIn("broken", detail)
+            self.assertIn("Selected provider compatible", detail)
             self.assertEqual(renorm_config.load(self.app, self.catalog), self.config)
 
     def _isolate_public_tools(self, *paths):

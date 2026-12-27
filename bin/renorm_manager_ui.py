@@ -245,7 +245,8 @@ class ManagerUI:
                 if self.page == "maintenance":
                     self._set_notice("")
                 else:
-                    self._set_notice(*self._validation_summary(report["validation"]))
+                    text, role = self._validation_summary(report["validation"])
+                    self._set_notice(text + " · See Maintenance", role)
             self._overview_cache = (report, None)
             key = renorm_manager.canonical(self.base_config)
             self._inventory_cache[key, key] = (packages, None)
@@ -542,9 +543,10 @@ class ManagerUI:
     @staticmethod
     def _validation_summary(result):
         issues = result["issues"]
-        text = f"Checked {result['count']} installations"
+        unit = "installation" if result["count"] == 1 else "installations"
+        text = f"Checked {result['count']} {unit}"
         if issues:
-            return text + f" · {len(issues)} issues in Packages: " + ", ".join(sorted(set(issues))), "warning"
+            return text + f" · Issues: {len(issues)}", "warning"
         return text + " · No issues found", "success"
 
     def _maintenance_entries(self):
@@ -574,6 +576,10 @@ class ManagerUI:
         if report and report.get("validation"):
             text, role = self._validation_summary(report["validation"])
             entries.append({"kind": "text", "text": text, "role": role})
+            for issue in report["validation"]["issues"]:
+                note = " · Selected provider compatible" if issue["provider_ok"] else ""
+                entries.append({"kind": "text", "role": "warning",
+                                "text": f"{issue['name']} · {issue['path']} · {issue['error']}{note}"})
         entries.extend([
             {"kind": "heading", "text": "Personal Neovim"},
             {"kind": "action", "id": "action:restore-personal", "label": "Restore personal extensions",

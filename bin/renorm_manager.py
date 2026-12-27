@@ -149,8 +149,9 @@ def _check_installations(app, config, deps, cancelled, validate_all):
             raise CancelledError()
         result = deps.candidate_evidence(name, path, recheck=validate_all)
         count += 1
-        if not result.get("ok"):
-            issues.append(name)
+        if validate_all and not result.get("ok"):
+            issues.append({"name": name, "path": str(path),
+                           "error": result.get("error") or "Check incomplete"})
     return count, issues
 
 
@@ -162,9 +163,12 @@ def load_display(app, config, cancelled, *, validate_all=False):
         # Discard pre-check observations, including stale or absent evidence.
         deps = renorm_deps.Dependencies.display_snapshot(app, cancelled)
     report = overview(app, config, deps=deps)
-    if validate_all:
-        report["validation"] = {"count": count, "issues": issues}
     packages = inventory(app, config, config, deps=deps)
+    if validate_all:
+        compatible = {item["name"] for item in packages["packages"] if item["compatible"]}
+        for issue in issues:
+            issue["provider_ok"] = issue["name"] in compatible
+        report["validation"] = {"count": count, "issues": issues}
     return deps, report, packages
 
 
