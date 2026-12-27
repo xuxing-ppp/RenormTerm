@@ -2,10 +2,19 @@
 
 ## 当前交接
 
-2026-12-27，分支 `refactor/nvim-environment` 已完成第 1 阶段（`112de76`）和第 2 阶段（`cbbf6eb`）。下一步按[计划](plan.md)第 3 阶段先移交配对、补全与 Git 行提示。插件、语言工具和外部工具设置桥接目前仍由原路径管理。不要在移交前开放直接修改本体的插件管理命令。
+2026-12-27，分支 `refactor/nvim-environment` 已完成第 1 阶段（`112de76`）、第 2 阶段（`cbbf6eb`）和第 3 阶段（`fa6a1bc`）。下一步按[计划](plan.md)第 4 阶段精简本体和 Manager，完善 Settings。先解决默认语言工具如何随推荐安装交付和已有个人配置如何继续使用，再删除 Manager 中普通语言的旧管理路径。
 
 - Mac 自带的 Python 3.9.6 不满足要求。可在当前终端临时使用 `export PATH="$HOME/.local/share/uv/python/cpython-3.12-macos-aarch64-none/bin:$PATH"`，已验证 Python 3.12.16，无需安装。
-- 需要 Ubuntu 验证时可从 Mac 用 `ssh xx-ubuntu`，仓库在 `~/Projects/RenormTerm`。先核对 `git status -sb` 和 `git rev-parse --short HEAD`。Ubuntu 工作树仍为 `8d7735c`，第 2 阶段在临时副本中覆盖对应源码和测试。开发前先确认工作树干净再快进到最新分支。两台机器的结果不能互相替代。
+- 需要 Ubuntu 验证时可从 Mac 用 `ssh xx-ubuntu`，仓库在 `~/Projects/RenormTerm`。先核对 `git status -sb` 和 `git rev-parse --short HEAD`。Ubuntu 工作树仍为 `8d7735c`，第 2、3 阶段使用临时源码副本。SSH 会话没有 Node.js 时可临时把已有的 `~/.nvm/versions/node/v24.21.0/bin` 放入 PATH。使用已装的 Private Neovim 0.13.0。不要改全局环境。
+
+## 第 3 阶段结果
+
+- 首次创建个人目录时同时提供 `init.lua`、`plugins.lua`、`lazy-lock.json`、`tools.lua`。已有目录一律不补写，包括只有第 2 阶段入口的开发配置。需要时可自行从 `config/nvim/starter/` 选取后三个文件。下载在 XDG 数据目录下的 `renormterm/editor/{lazy,mason}`。详见[使用说明](docs/installation.md#plugins-and-language-tools)。
+- 配对、补全、Git 行提示、Conform 和 nvim-lint 进入个人模板。安装器在没有个人目录时预备锁定副本，初次启动离线复制，之后本体清理可回收原副本。核心改用原生运行路径，交互 Lazy 看不到这些插件。个人插件、导入模块、依赖和可信项目声明在加载前检查冲突。一个冲突会停用本批插件，工作区和个人文件保留。恢复命令仅处理已声明且锁定的插件，失败保留原锁。直接使用 Lazy 更新会改个人锁。
+- 普通语言服务从个人清单启动。默认的 `managed = true` 条目仍使用 Manager 已启用和验证的绑定，不随个人仓库迁移。个人版本条目使用独立 Mason，按声明检查前置程序、版本、收据和可执行文件链接。直接用 Mason 安装不自动加入清单。恢复须在编辑器里分别确认 `:EditorRestorePlugins` 和 `:EditorRestoreTools`。第 4 阶段再接 Manager。个人 Lua 仍需信任，不提供任意发行版兼容或恶意代码隔离。
+- 移除了主动读取外部工具设置的桥接，原生项目配置保留。Tinymist 继续由本体提供，关闭编辑支持时预览仍使用验证过的命令。新终端使用选中的 Python 环境。快捷键前缀、文件树和 Settings 偏好未改。
+- Mac Shared、Ubuntu Private 均通过 `tests/user-config.sh`、`tests/editor-extensions.py` 6 组、`tests/markdownlint-config.sh`、`features-config.lua`、`preview-unit.lua`、`preview-live-paths.lua`、`sync-unit.lua`、`tinymist-lifecycle.lua` 和 `tests/tinymist-sync.py` 7 项。更新了已过期的配置测试，旧工具桥接和命令测试由现行执行计划及真实编辑器接入测试替代。Mac 通过 14 项 private-maintenance 和本地包 build、verify，Ubuntu 单跑新增的清理用例。Mac 首轮维护超时，Taplo 单独在沙箱内也崩溃，沙箱外隔离复测通过。Ubuntu 补入现有 Node.js 路径，终端测试改为等子进程退出再读取结果，两端均通过。
+- 真实 Lazy 和 Mason 使用本地测试源，实际格式化使用 StyLua、Taplo、markdownlint-cli2。清单外的语言服务使用能实际连接缓冲区的测试程序，平台不支持与离线失败用受控样例验证。预览和双向跳转验证覆盖模拟窗格、坐标、客户端和本地通信，未做完整图形界面验收。未在线下载全套工具、安装到日常环境、实测跨版本升级或发布。两端临时副本和本地制品已清理。
 
 ## 第 2 阶段结果
 
