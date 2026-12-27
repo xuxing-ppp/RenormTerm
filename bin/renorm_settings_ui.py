@@ -32,11 +32,9 @@ import renorm_title
 SETTINGS_TITLE = "RenormTerm Settings"
 SETTINGS_ARGUMENT = "_settings"
 SECTIONS = (("appearance", "Appearance"), ("editor", "Editor"), ("preview", "Preview"),
-            ("workspace", "Workspace"), ("languages", "Languages"),
-            ("integrations", "Integrations"))
-COMPONENT_LABELS = {"lsp": "Language server (LSP)", "formatter": "Formatter",
-                    "linter": "Linter", "compiler": "Compiler"}
-SWITCH_KINDS = ("feature", "language", "component")
+            ("workspace", "Workspace"), ("languages", "Languages"))
+COMPONENT_LABELS = {"lsp": "Language server (LSP)", "linter": "Automatic lint"}
+SWITCH_KINDS = ("language", "component")
 MODE_LABELS = {"pdf": "PDF", "live": "Live PDF", "markdown": "Markdown", "disabled": "Disabled"}
 REFRESH_VALUES = (("change", "On change"), ("save", "On save"))
 THEME_NOTICE = "Theme saved. Close and reopen the workspace to apply."
@@ -157,7 +155,6 @@ class SettingsUI:
     def _load_switches(self):
         self._cancel_checks()
         self._problems = None
-        self._group_blocked = {}
         try:
             self.switches, _, self.snapshot = renorm_config.load_snapshot(self.app, self.builtins)
             self.switch_error = ""
@@ -173,9 +170,7 @@ class SettingsUI:
 
     def _set_evidence(self, statuses):
         platform = renorm_manager.platform_name(self.app)
-        # Group changes may enable a prerequisite (e.g. LSP) alongside its formatter.
-        self._group_blocked = renorm_manager.switch_tool_problems(self.builtins, platform, statuses)
-        self._problems = renorm_manager.switch_problems(self.builtins, self.switches, self._group_blocked)
+        self._problems = renorm_manager.switch_tool_problems(self.builtins, platform, statuses)
 
     def _refresh_checks(self, worker):
         if self._checking is not None:
@@ -187,59 +182,43 @@ class SettingsUI:
                     self.notice, self.notice_role = str(error), "warning"
                 finally:
                     self._checking = None
-        elif (self._problems is None and not self.switch_error
-              and SECTIONS[self.section][0] in ("languages", "integrations", "preview")):
+        elif self._problems is None and not self.switch_error:
             self._cancelled = Event()
             self._checking = worker.submit(
-                renorm_manager.switch_evidence, self.app, self.switches, self._cancelled)
+                renorm_manager.check_language_tools, self.app, self.switches, self._cancelled,
+                workspace=bool(self.session))
 
-    def _switch_rows(self, section):
+    def _language_rows(self):
         if self.switch_error:
             return []
-
-        def switch(kind, key, label, value, note, role=None):
-            problem = ""
-            if kind != "language":
-                identifier = f"feature.{key}" if kind == "feature" else f"{key}.{role}"
-                problem = self._problems.get(identifier, "") if self._problems is not None else ""
-            return {"kind": kind, "key": key, "role": role, "label": label,
-                    "value": value, "note": problem or note, "problem": problem, "readonly": False,
-                    "options": [("on", "On"), ("off", "Off")]}
-
         rows = []
-        if section == "languages":
-            for key, language in self.builtins.languages.items():
-                values = self.switches["languages"][key]
-                eligible = [r for r in values if f"{key}.{r}" not in self._group_blocked]
-                count = sum(values[r] for r in eligible)
-                state = "off" if not count else "on" if count == len(eligible) else "mixed"
-                expanded = key in self.expanded_languages
-                rows.append(switch("language", key, ("▾ " if expanded else "▸ ") + language["name"],
-                                   state, f"{count}/{len(eligible)} on"))
-                if len(eligible) < len(values):
-                    rows[-1]["note"] = f"{len(eligible)}/{len(values)} available"
-                    if not eligible:
-                        rows[-1]["problem"] = "Expand to see missing requirements"
-                if expanded:
-                    for role, tools in language["components"].items():
-                        note = ", ".join(tools)
-                        required = self.builtins.component_requires(key, role)
-                        if required:
-                            note += " · Needs " + ", ".join(item.upper() for item in required)
-                        label = COMPONENT_LABELS.get(role, role.title())
-                        rows.append(switch("component", key, "    " + label,
-                                           "on" if values[role] else "off", note, role))
-        else:
-            platform = "darwin" if self.app.host.DARWIN else "linux"
-            for key, feature in self.builtins.features.items():
-                if feature["group"] != section or not self.builtins.feature_applies(feature, platform):
-                    continue
-                note = ("Built in" if platform in feature.get("builtin", [])
-                        else ", ".join(feature["tools"]))
-                for required in feature.get("requires", []):
-                    note += " · Needs " + self.builtins.features[required]["name"]
-                rows.append(switch("feature", key, feature["name"],
-                                   "on" if self.switches["features"][key] else "off", note))
+        problems = self._problems or {}
+        for key, language in self.builtins.languages.items():
+            components = self.builtins.automatic_components(key)
+            if not components:
+                continue
+            values = self.switches["languages"][key]
+            eligible = [r for r in components if f"{key}.{r}" not in problems]
+            count = sum(values[r] for r in eligible)
+            state = "off" if not count else "on" if count == len(eligible) else "mixed"
+            expanded = key in self.expanded_languages
+            note = (f"{count}/{len(eligible)} on" if len(eligible) == len(components)
+                    else f"{len(eligible)}/{len(components)} available")
+            rows.append({"kind": "language", "key": key, "role": None, "value": state,
+                         "label": ("▾ " if expanded else "▸ ") + language["name"],
+                         "note": note, "readonly": False,
+                         "problem": "" if eligible else "Expand to see missing requirements",
+                         "options": [("on", "On"), ("off", "Off")]})
+            if expanded:
+                for role, tools in components.items():
+                    problem = problems.get(f"{key}.{role}", "")
+                    label = COMPONENT_LABELS[role]
+                    if role == "linter" and any(self.builtins.mason.get(t, {}).get("lsp") for t in tools):
+                        label += " (LSP)"
+                    rows.append({"kind": "component", "key": key, "role": role,
+                                 "label": "    " + label, "value": "on" if values[role] else "off",
+                                 "note": problem or ", ".join(tools), "problem": problem,
+                                 "readonly": False, "options": [("on", "On"), ("off", "Off")]})
         return rows
 
     def _explain(self, problem):
@@ -255,45 +234,31 @@ class SettingsUI:
             self.notice_role = "warning"
             return
         if self._checking is not None:
-            self.notice, self.notice_role = "Reading tool status. Try again shortly.", "hint"
+            self.notice, self.notice_role = "Checking language tools. Try again shortly.", "hint"
             return
         config = deepcopy(self.switches)
         defaults = self.builtins.default_config() if value is None else None
-        changes = {}
+        changes = []
         tools = set()
         for row in rows:
             key = row["key"]
-            if row["kind"] == "feature":
-                changes["feature." + key] = (config["features"], key)
-                tools.update(self.builtins.feature_tools(
-                    {"features": {key: True}}, renorm_manager.platform_name(self.app)))
-            else:
-                values = config["languages"][key]
-                roles = [row["role"]] if row["role"] else values
-                for role in roles:
-                    changes[f"{key}.{role}"] = (values, role)
-                    tools.update(self.builtins.languages[key]["components"][role])
-        for identifier, (target, field) in changes.items():
-            group, role = identifier.split(".", 1)
-            if defaults:
-                target[field] = (defaults["features"][role] if group == "feature"
-                                 else defaults["languages"][group][role])
-            else:
-                target[field] = value == "on"
+            components = self.builtins.automatic_components(key)
+            for role in ([row["role"]] if row["role"] else components):
+                changes.append((key, role))
+                tools.update(components[role])
+                config["languages"][key][role] = (defaults["languages"][key][role] if defaults
+                                                  else value == "on")
         skipped = []
         try:
             if value != "off" or any(row["kind"] == "language" for row in rows):
                 platform = renorm_manager.platform_name(self.app)
                 statuses = renorm_manager.switch_evidence(self.app, config, names=tools)
                 problems = renorm_manager.switch_tool_problems(self.builtins, platform, statuses)
-                if value != "off":
-                    problems = renorm_manager.switch_problems(self.builtins, config, problems)
-                for identifier, (target, field) in changes.items():
-                    if identifier in problems:
-                        group, role = identifier.split(".", 1)
-                        target[field] = (self.switches["features"][role] if group == "feature"
-                                         else self.switches["languages"][group][role])
-                        skipped.append(problems[identifier])
+                for key, role in changes:
+                    problem = problems.get(f"{key}.{role}")
+                    if problem:
+                        config["languages"][key][role] = self.switches["languages"][key][role]
+                        skipped.append(problem)
             if skipped and config == self.switches:
                 self._load_switches()
                 self._explain(skipped[0])
@@ -373,13 +338,9 @@ class SettingsUI:
                            for v in renorm_settings.BY_KEY[key]["values"]]
                 rows.append({"kind": key, "key": key, "label": label, "options": options,
                              "value": self.data.get(key, self.defaults[key]), "readonly": False, "note": note})
-        elif section in ("languages", "integrations"):
-            return self._switch_rows(section)
+        elif section == "languages":
+            return self._language_rows()
         else:
-            rows.extend(self._switch_rows(section))
-            if rows:
-                rows[0]["heading"] = "Preview features"
-            first_default = len(rows)
             for ext in sorted(self.catalog):
                 entry = self.catalog[ext]
                 value = self.data.get("preview_defaults", {}).get(ext, entry["default"])
@@ -390,8 +351,8 @@ class SettingsUI:
                     "label": "." + ext + "  " + entry["name"],
                     "value": value, "options": options, "readonly": False, "note": "",
                 })
-            if len(rows) > first_default:
-                rows[first_default]["heading"] = "Preview defaults"
+            if rows:
+                rows[0]["heading"] = "Preview defaults"
             stored = self.data.get("typst_save_only", self.defaults["typst_save_only"])
             rows.append({
                 "kind": "typst_save_only", "key": "typst_save_only",
@@ -529,7 +490,7 @@ class SettingsUI:
         section = SECTIONS[self.section][0]
         rows = self.rows()
         if rows and rows[self.row]["kind"] in SWITCH_KINDS:
-            self._save_switches([r for r in rows if r["kind"] in ("language", "feature")])
+            self._save_switches([r for r in rows if r["kind"] == "language"])
             return
         try:
             renorm_settings.reset_section(self.config, self.root, section)
@@ -608,7 +569,7 @@ class SettingsUI:
             if self.focus == "content":
                 self.focus = "nav"
             return False
-        if key in ("1", "2", "3", "4", "5", "6"):
+        if key in ("1", "2", "3", "4", "5"):
             self._select_section(int(key) - 1)
             return False
         if key == "\t":
@@ -725,15 +686,16 @@ class SettingsUI:
             title += " › " + ("Preview defaults" if rows[selected]["kind"] == "preview"
                               else rows[selected]["label"])
         prompt.put(y, content_x, renorm_display.clip(title, width - content_x - 2), "title")
-        if self.switch_error and SECTIONS[self.section][0] in ("languages", "integrations", "preview"):
+        if self.switch_error and SECTIONS[self.section][0] == "languages":
             prompt.put(y + 1, content_x, renorm_display.clip("Switches unavailable: " + self.switch_error,
                        width - content_x - 2), "warning")
+        elif self._checking is not None:
+            prompt.put(y + 1, content_x, renorm_display.clip("Checking language tools…",
+                       width - content_x - 2), "hint")
         elif rows and rows[selected]["kind"] in SWITCH_KINDS:
-            hint = ("Enter Expand · Space Toggle available" if rows[selected]["kind"] == "language"
-                    else "Built-in switch · Tools in Manager → Packages")
-            if self._checking is not None:
-                hint = "Reading tool status…"
-            elif rows[selected].get("problem"):
+            hint = ("Auto-start · Enter Expand · Space Toggle available" if rows[selected]["kind"] == "language"
+                    else "Built-in auto-start · Personal LSPs in editor/tools.lua")
+            if rows[selected].get("problem"):
                 hint = rows[selected]["problem"]
             if self.session:
                 hint = ("View only · Enter Expand/collapse" if rows[selected]["kind"] == "language"
@@ -764,10 +726,10 @@ class SettingsUI:
             mark = "› " if focused else "  "
             value = next((label for value, label in row["options"] if value == row["value"]), "Mixed")
             if self._checking is not None and row["kind"] in SWITCH_KINDS:
-                value = "…"
+                value = "Checking…"
             elif problem:
                 value = "—" if row["kind"] != "language" else "Unavailable"
-            note = row.get("note", "")
+            note = "" if self._checking is not None and row["kind"] == "language" else row.get("note", "")
             prefix = mark + row["label"]
             suffix = value + (("  ·  " + note) if note else "")
             room = max(1, width - content_x - 4)
@@ -808,7 +770,7 @@ class SettingsUI:
         narrow = width < 72
         if self.focus == "nav":
             hints = ("↑↓ Move  Enter Open  q" if narrow
-                     else "↑↓ Move   Enter Open   r Reload   q Close")
+                     else "↑↓ Move   Enter Open   r Refresh   q Close")
         elif self.migration == "failed":
             hints = ("Read-only  Esc Nav  q" if narrow
                      else "Read-only   Esc Nav   q Close")
@@ -820,8 +782,8 @@ class SettingsUI:
         elif self.session and rows and rows[selected]["kind"] in SWITCH_KINDS:
             hints = "Close workspaces and run renorm settings to edit"
         else:
-            hints = ("↑↓ Move  Space Change  r Reload  R Reset  Esc Nav  q" if narrow
-                     else "↑↓ Move   ←→/Space Change   r Reload   R Reset…   Esc Nav   q Close")
+            hints = ("↑↓ Move  Space Change  r Refresh  R Reset  Esc Nav  q" if narrow
+                     else "↑↓ Move   ←→/Space Change   r Refresh   R Reset…   Esc Nav   q Close")
         available = width - 4
         if self.notice:
             available = max(0, width - renorm_display.display_width(self.notice) - 6)

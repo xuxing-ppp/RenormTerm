@@ -42,7 +42,7 @@ locally or on a remote machine over SSH.
 | **Document previews** | Markdown, PDF, images, static and live Typst previews, and Pandoc document conversion with optional tools. |
 | **Language tools** | Optional language servers, formatters, linters and Typst compilation. |
 | **Git and GitHub** | Lazygit integration and optional GitHub workflows. |
-| **Manager and Settings** | Configure features and providers, inspect package status, review maintenance operations and tune appearance, editor, preview and workspace preferences. |
+| **Manager and Settings** | Configure language services and providers, inspect package status, review maintenance operations and tune appearance, editor, preview and workspace preferences. |
 
 ## Installation
 
@@ -195,15 +195,21 @@ dependencies are unavailable. For ordinary Private language tools, a new install
 the current Mason registry version. Repair reuses the recorded version.
 Tinymist stays pinned for Typst preview and navigation.
 
-Open Settings with `renorm settings` or the workspace shortcut `,` to configure
-preferences. Close workspaces and persistent terminals before changing built-in
-switches with `renorm settings`. Use **3 Preview** for viewers, **5 Languages**
-for per-language controls and **6 Integrations** for Git, GitHub and persistent
-terminals. Enter expands a language. Space toggles the available components
-or an individual switch. Dimmed switches keep their saved preference. Check
-the indicated tool in **Manager → Packages** or use **Maintenance → Validate All**
-for unchecked tools. Back in Settings press `r` to reload or `R` for reset options.
-Switch changes save immediately for the next workspace and leave packages untouched.
+Open `renorm settings` or use the workspace shortcut `,`. **3 Preview** selects
+how to open documents and when to refresh them. **5 Languages** controls
+built-in language servers and automatic linting. Standalone Settings checks
+these tools in the background on open and on `r`, reusing valid results.
+A workspace shows its current tool status read-only.
+
+Close workspaces and persistent terminals before changing language switches.
+Enter expands a language. Space toggles available items. Dimmed entries keep
+their preferences. Review missing tools in **Manager → Packages**. Changes take
+effect next workspace and leave installations untouched.
+
+Packages lists the built-in choices. You can [customize or replace ordinary
+language servers](docs/installation.md#plugins-and-language-tools) in
+`~/.config/renormterm/editor/tools.lua`. Tinymist is reserved for Typst preview
+and navigation. Personal servers have their own startup settings.
 
 Reopen the tree for file tree defaults, reconnect for the workspace
 prefix, and restart the workspace for theme and shortcut hint delay changes.

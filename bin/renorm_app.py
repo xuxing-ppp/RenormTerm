@@ -1079,7 +1079,7 @@ def feature_message(identifier):
         return (f"{identifier} is unavailable: the global execution plan is unavailable; "
                 "close all workspaces and reopen.")
     if plan.get("configured_features", {}).get(identifier) is not True:
-        return f"{identifier} is off. Enable it in renorm settings after closing workspaces."
+        return f"{identifier} is off. Close workspaces and run renorm manage install --feature {identifier}=on."
     feature = catalog.features.get(identifier) or {}
     for tool in feature.get("tools", []):
         record = (plan.get("tools") or {}).get(tool) or {}

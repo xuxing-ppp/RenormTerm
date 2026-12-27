@@ -445,7 +445,7 @@ class ManagerUI:
                     entries.append({"kind": "text", "role": "warning",
                                     "text": label + " · " + " · ".join(reasons)})
                 entries.append({"kind": "text", "role": "hint",
-                                "text": "Tools in Packages · Switches in renorm settings"})
+                                "text": "Tools in Packages · Auto-start in renorm settings → Languages"})
             source = report["source"]
             deployment = report["deployment"]
             python = report["status"].get("python") or {}
@@ -468,7 +468,7 @@ class ManagerUI:
 
     def _configuration_entries(self):
         entries = [{"kind": "heading", "text": "Configuration"}]
-        entries.append({"kind": "text", "text": "renorm settings  ·  Languages, Preview and Integrations"})
+        entries.append({"kind": "text", "text": "renorm settings  ·  Language auto-start and preview preferences"})
         entries.append({"kind": "text", "role": "hint", "text": str(renorm_config.config_path(self.app))})
         entries.append({"kind": "action", "id": "personal", "label": "Personal configuration",
                         "detail": str(self.app.CONFIG / "editor" / "init.lua"),
@@ -520,6 +520,9 @@ class ManagerUI:
         if error is not None:
             return [{"kind": "text", "role": "error", "text": "Package inventory unavailable: " + error}]
         entries = []
+        if self.tabs["packages"] == "language-tools":
+            entries.append({"kind": "text", "role": "hint",
+                            "text": "Custom LSPs in editor/tools.lua · Tinymist reserved for Typst preview"})
         if self._package_search or self._package_editing:
             entries.append({"kind": "text", "role": "hint",
                             "text": "Filter: " + self._package_search})
@@ -671,6 +674,15 @@ class ManagerUI:
             {"kind": "text", "role": role, "text": record.get("status_label") or status or "Unknown"},
             {"kind": "text", "text": "Version  " + str(record.get("version") or "Unknown")},
         ]
+        if name == "tinymist":
+            entries.append({"kind": "text", "role": "hint",
+                            "text": "Reserved for Typst preview and navigation. Keep it out of tools.lua."})
+        elif self.catalog.mason.get(name, {}).get("lsp"):
+            entries.extend([
+                {"kind": "text", "role": "hint", "text": "Built-in LSP · Auto-start in Settings → Languages"},
+                {"kind": "text", "text": "Customize or replace it in " + str(self.app.CONFIG / "editor" / "tools.lua")},
+                {"kind": "text", "role": "hint", "text": "Personal servers have their own settings."},
+            ])
         if record.get("error"):
             entries.append({"kind": "text", "role": role, "text": str(record["error"])})
         entries.append({"kind": "heading", "text": "Configured Provider"})
@@ -1688,10 +1700,10 @@ class ManagerUI:
             ("body", "a         review and apply staged configuration changes"),
             ("body", "r         reload configuration and dependency state"),
             ("body", "?         show this help; q quits"),
-            ("section", "Tool checks and built-in switches"),
+            ("section", "Tool checks and language services"),
             ("body", "On open and reload, required tools are checked if needed."),
             ("body", "Maintenance → Validate All rechecks every installed copy, including unused tools."),
-            ("body", "Use renorm settings for Languages, Preview and Integrations."),
+            ("body", "Settings → Languages controls built-in LSPs and automatic lint."),
             ("body", "Personal tools.lua can change which servers run. Use :checkhealth vim.lsp in the file to check."),
             ("section", "Standalone Manager"),
             ("body", "Manager runs only from `renorm manage`. It does not require a workspace, "

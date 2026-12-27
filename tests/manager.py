@@ -459,21 +459,11 @@ class ManagerTests(unittest.TestCase):
         ui._handle(" ")
         self.assertEqual(ui.rows()[0]["value"], "off")
         ui._handle("6")
-        integrations = {r["key"] for r in ui.rows()}
-        ui._mouse_value(ui.rows()[0], "off")
-        ui._handle("3")
-        previews = {r["key"] for r in ui.rows() if r["kind"] == "feature"}
-        self.assertEqual(previews | integrations, set(self.catalog.features))
-        ui._handle(" ")
+        self.assertEqual(ui.section, 4)
         ui = renorm_settings_ui.SettingsUI(self.app)
-        for key in ("3", "5", "6"):
-            ui._handle(key)
-            self.assertEqual(ui.rows()[0]["value"], "off")
-            if key == "5":
-                ui._reset_section()
-            else:
-                ui.prompt = SimpleNamespace(confirm=lambda *args: "current")
-                ui._handle("R")
+        ui._handle("5")
+        self.assertEqual(ui.rows()[0]["value"], "off")
+        ui._reset_section()
         self.assertEqual(renorm_config.load(self.app, self.catalog), self.config)
         self.assertFalse((self.app.CONFIG / "settings.json").exists())
         self.assertFalse(list(self.app.RUNTIME_DATA.iterdir()))
@@ -501,68 +491,97 @@ class ManagerTests(unittest.TestCase):
         self.assertEqual(renorm_config.load(self.app, self.catalog), self.config)
         ui._handle("k")
         ui._handle(" ")
-        expected = {"lsp": False, "formatter": True, "linter": True}
+        expected = {"lsp": False, "formatter": False, "linter": True}
         self.assertEqual(renorm_config.load(self.app, self.catalog)["languages"]["python"], expected)
         ui._reset_section()
         self.assertEqual(renorm_config.load(self.app, self.catalog)["languages"]["python"], expected)
         statuses.clear()
         ui._handle("r")
         ui._handle(" ")
-        self.assertTrue(all(ui.switches["languages"]["python"].values()))
+        self.assertEqual(ui.switches["languages"]["python"], dict(expected, lsp=True))
 
-    def test_switch_refresh_preserves_enabled_preferences_and_skips_probes(self):
-        self._isolate_public_tools(self.empty_bin)
-        tool = self.empty_bin / "tmux"
-        tool.write_text("#!/bin/sh\nexit 1\n")
-        tool.chmod(0o755)
-        self.config["dependencies"]["providers"]["tmux"] = "shared"
+    def test_settings_checks_selected_auto_tools_once_on_open_and_refreshes(self):
+        second = self.base / "second"
+        second.mkdir()
+        self._isolate_public_tools(self.empty_bin, second)
+        tool = self.empty_bin / "ruff"
+        for path in (tool, second / "ruff", self.empty_bin / "tmux", self.empty_bin / "stylua"):
+            path.write_text("#!/bin/sh\nexit 1\n")
+            path.chmod(0o755)
+        for name in ("ruff", "tmux", "stylua"):
+            self.config["dependencies"]["providers"][name] = "shared"
+        self.config["languages"]["python"]["linter"] = False
         renorm_config.save(self.app, self.config)
         ui = renorm_settings_ui.SettingsUI(self.app)
-        ui._handle("6")
-        with patch("renorm_validation.probe_candidate", side_effect=AssertionError("probe")), \
+        with patch.object(renorm_deps.Dependencies, "external_mason_probe",
+                          return_value=("1.0", True)) as probe, \
                 ThreadPoolExecutor(max_workers=1) as worker:
-            for problem in ("Not checked: tmux", "Missing: tmux"):
-                ui._handle("r")
-                ui._refresh_checks(worker)
-                ui._checking.result(timeout=5)
-                ui._refresh_checks(worker)
-                self.assertEqual(ui.rows()[0]["problem"], problem)
-                ui._handle(" ")
-                self.assertIn(problem, ui.notice)
+            ui._refresh_checks(worker)
+            ui._handle("5")
+            ui._handle("\n")
+            ui._mouse_value(ui.rows()[2], "on")
+            self.assertIn("Checking", ui.notice)
+            ui._checking.result(timeout=5)
+            ui._refresh_checks(worker)
+            self.assertEqual(ui.rows()[2]["problem"], "")
+            self.assertIn("LSP", ui.rows()[2]["label"])
+            probe.assert_called_once_with("ruff", tool)
+            with patch("renorm_validation.probe_candidate", side_effect=AssertionError("probe")):
+                for problem in ("", "Missing: ruff"):
+                    ui._handle("r")
+                    ui._refresh_checks(worker)
+                    ui._checking.result(timeout=5)
+                    ui._refresh_checks(worker)
+                    self.assertEqual(ui.rows()[2]["problem"], problem)
+                    tool.unlink(missing_ok=True)
+                    (second / "ruff").unlink(missing_ok=True)
+                ui._mouse_value(ui.rows()[2], "on")
+                self.assertIn("Missing: ruff", ui.notice)
                 self.assertEqual(renorm_config.load(self.app, self.catalog), self.config)
-                tool.unlink(missing_ok=True)
 
-    def test_group_respects_linked_switches_and_rechecks_before_enabling(self):
+    def test_settings_workspace_uses_plan_and_cancel_stops_checks(self):
+        plan = {"tools": {"ruff": {"available": False}, "pyright": {"available": True}}}
+        event = threading.Event()
+        with patch("renorm_plan.read", return_value=plan), \
+                patch.object(renorm_deps.Dependencies, "resolve", side_effect=AssertionError("resolve")):
+            self.assertEqual(renorm_manager.check_language_tools(self.app, self.config, event, workspace=True),
+                             {"ruff": "unavailable", "pyright": "compatible"})
+            event.set()
+            with self.assertRaises(renorm_manager.CancelledError):
+                renorm_manager.check_language_tools(self.app, self.config, event, workspace=False)
+
+    def test_settings_preserves_on_demand_choices_and_rechecks_before_enabling(self):
         statuses = {}
         self.patch_resolve(lambda name, policy: decision(name, policy, statuses.get(name, "compatible")))
+        self.config["features"]["git"] = False
+        self.config["features"]["pdf_preview"] = False
+        self.config["languages"]["typst"]["compiler"] = False
+        renorm_config.save(self.app, self.config)
         ui = renorm_settings_ui.SettingsUI(self.app)
         ui._handle("5")
         ui._handle("j")
         ui._handle(" ")
-        self.assertFalse(any(ui.switches["languages"]["c"].values()))
+        self.assertEqual(ui.switches["languages"]["c"], {"lsp": False, "formatter": True})
+        report = renorm_manager.overview(self.app, ui.switches)
+        self.assertNotIn("C/C++", report["switch_issues"])
+        self.assertIn("Enable Git Integration", report["switch_issues"]["GitHub Integration"])
         ui._handle("\n")
-        ui._handle("j")
-        ui._handle("j")
+        self.assertEqual([r["role"] for r in ui.rows() if r["key"] == "c"], [None, "lsp"])
+        statuses["clangd"] = "incompatible"
         ui._handle(" ")
-        self.assertIn("Enable LSP", ui.notice)
-        ui._handle("k")
-        ui._handle("k")
-        ui._handle(" ")
-        self.assertTrue(all(ui.switches["languages"]["c"].values()))
-        ui._handle("3")
-        ui._handle(" ")
-        self.assertFalse(ui.switches["features"]["pdf_preview"])
-        statuses["termpdf"] = "incompatible"
-        ui._handle(" ")
-        self.assertIn("Incompatible: termpdf", ui.notice)
-        self.assertFalse(ui.switches["features"]["pdf_preview"])
-        ui._handle("6")
-        ui._handle("j")
-        ui._handle(" ")
-        self.assertFalse(ui.switches["features"]["git"])
-        self.assertTrue(ui.switches["features"]["github"])
-        ui._set_evidence(renorm_manager.switch_evidence(self.app, ui.switches))
-        self.assertEqual(ui.rows()[2]["problem"], "Enable Git Integration")
+        self.assertIn("Incompatible: clangd", ui.notice)
+        self.assertFalse(ui.switches["languages"]["c"]["lsp"])
+        statuses.clear()
+        ui._reset_section()
+        self.assertEqual(renorm_config.load(self.app, self.catalog), self.config)
+
+    def test_language_packages_explain_personal_servers_and_tinymist(self):
+        self._isolate_public_tools(self.empty_bin)
+        ui = renorm_manager_ui.ManagerUI(self.app)
+        ui.tabs["packages"] = "language-tools"
+        self.assertIn("editor/tools.lua", str(ui._package_entries()))
+        self.assertIn("editor/tools.lua", str(ui._package_detail_entries("pyright")))
+        self.assertIn("Reserved for Typst", str(ui._package_detail_entries("tinymist")))
 
     def test_inventory_shows_leading_shared_version_even_if_only_later_copy_works(self):
         second = self.base / "second"
@@ -588,8 +607,9 @@ class ManagerTests(unittest.TestCase):
         self.assertLess(report["checks"]["compatible"], report["checks"]["total"])
 
     def test_settings_respects_activity_and_concurrent_provider_saves(self):
+        self.patch_resolve(lambda name, policy: decision(name, policy))
         ui = renorm_settings_ui.SettingsUI(self.app)
-        ui._handle("6")
+        ui._handle("5")
         with patch.object(renorm_maintenance, "activity", return_value=active()):
             ui._handle(" ")
             self.assertIn("Close running", ui.notice)
@@ -602,7 +622,7 @@ class ManagerTests(unittest.TestCase):
         self.assertEqual(renorm_config.load(self.app, self.catalog), manager.stage)
         ui._handle(" ")
         saved = renorm_config.load(self.app, self.catalog)
-        self.assertFalse(saved["features"]["persistent_terminals"])
+        self.assertFalse(saved["languages"]["python"]["lsp"])
         self.assertEqual(saved["dependencies"], manager.stage["dependencies"])
 
     def test_auto_checks_only_missing_selected_tools_and_full_check_covers_copies(self):

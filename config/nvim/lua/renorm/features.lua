@@ -278,7 +278,8 @@ end
 function M.notify(identifier)
   if not M.configured(identifier) then
     vim.notify(M.feature_name(identifier)
-      .. " is off. Enable it in renorm settings after closing workspaces.", vim.log.levels.INFO)
+      .. " is off. Close workspaces and run renorm manage install --feature " .. identifier .. "=on",
+      vim.log.levels.INFO)
   else
     vim.notify(M.feature_name(identifier)
       .. " is unavailable: " .. M.reason(identifier)

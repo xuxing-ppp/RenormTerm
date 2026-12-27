@@ -6,6 +6,7 @@ the shared resolver, reviewed plan validation and applying through the same
 maintenance/install/clean core used by the CLI.
 """
 
+from concurrent.futures import CancelledError
 from contextlib import contextmanager
 import hashlib
 import json
@@ -127,15 +128,44 @@ def _availability_from_status(app, config, status):
             "unchecked": unchecked}
 
 
-def switch_evidence(app, config, cancelled=None, *, names=None):
-    """Read selected tools, including those for switches that are currently off."""
+def _check_selected(deps, config, names, cancelled):
+    """Fill missing evidence for leading candidates only. Never probe alternatives."""
+    count = 0
+    for name in sorted(names):
+        if cancelled.is_set():
+            raise CancelledError()
+        decision = deps.resolve(name, config, probe=False)
+        if decision["status"] == "not-checked":
+            deps.candidate_evidence(name, decision["candidates"][0]["path"])
+            count += 1
+    return count
+
+
+def switch_evidence(app, config, *, names):
+    """Recheck saved evidence before changing preferences, without launching tools."""
+    deps = renorm_deps.Dependencies.display_snapshot(app)
+    return {name: deps.resolve(name, config, probe=False)["status"]
+            for name in sorted(deps.catalog.runtime_closure(names))}
+
+
+def check_language_tools(app, config, cancelled, *, workspace):
+    """Settings checks automatic language services, including currently Off choices."""
+    if workspace:
+        # The editor's private PATH must not be used to reselect Shared programs.
+        import renorm_plan
+        plan = renorm_plan.read(app)
+        return {name: "compatible" if tool["available"] else "unavailable"
+                for name, tool in plan["tools"].items()}
+
     deps = renorm_deps.Dependencies.display_snapshot(app, cancelled)
     catalog = deps.catalog
-    if names is None:
-        defaults = catalog.default_config()
-        names = catalog.feature_tools(defaults, platform_name(app)) | catalog.component_tools(defaults)
-    return {name: deps.resolve(name, config, probe=False)["status"]
-            for name in sorted(catalog.runtime_closure(names))}
+    names = catalog.runtime_closure(
+        tool for key in catalog.languages
+        for tools in catalog.automatic_components(key).values() for tool in tools)
+    if _check_selected(deps, config, names, cancelled):
+        deps = renorm_deps.Dependencies.display_snapshot(app, cancelled)
+    # Discard any cached pre-check observations before reporting results.
+    return {name: deps.resolve(name, config, probe=False)["status"] for name in names}
 
 
 def switch_tool_problems(catalog, platform, statuses):
@@ -152,7 +182,7 @@ def switch_tool_problems(catalog, platform, statuses):
                  else catalog.languages[group]["components"][role])
         required = catalog.runtime_closure(tools)
         for status, label in (("uninstalled", "Missing"), ("incompatible", "Incompatible"),
-                              ("not-checked", "Not checked")):
+                              ("unavailable", "Unavailable"), ("not-checked", "Not checked")):
             names = sorted(name for name in required if statuses.get(name, "not-checked") == status)
             if names:
                 problems[key] = label + ": " + ", ".join(names)
@@ -163,46 +193,24 @@ def switch_tool_problems(catalog, platform, statuses):
     return problems
 
 
-def switch_problems(catalog, config, tool_problems):
-    """Account for prerequisite switches in the proposed configuration."""
-    problems = dict(tool_problems)
-    for key, feature in catalog.features.items():
-        for parent in feature.get("requires", []):
-            if not config["features"][parent]:
-                problems["feature." + key] = "Enable " + catalog.features[parent]["name"]
-    for key, language in catalog.languages.items():
-        for role in language["components"]:
-            for parent in catalog.component_requires(key, role):
-                if not config["languages"][key][parent]:
-                    problems[f"{key}.{role}"] = "Enable " + parent.upper()
-    return problems
-
-
 def _check_installations(app, config, deps, cancelled, validate_all):
     """Check only selected, required tools unless the user requests every copy."""
-    from concurrent.futures import CancelledError
-
-    def targets():
-        if validate_all:
-            for record in inventory(app, config, config, deps=deps)["packages"]:
-                for candidate in record["candidates"]:
-                    yield record["name"], candidate["path"]
-        else:
-            context = renorm_maintenance.Context(app, config, deps=deps)
-            for name in sorted(context.required_names | context.required_mason):
-                decision = deps.resolve(name, config, probe=False)
-                if decision["status"] == "not-checked":
-                    yield name, decision["candidates"][0]["path"]
+    if not validate_all:
+        context = renorm_maintenance.Context(app, config, deps=deps)
+        names = context.required_names | context.required_mason
+        return _check_selected(deps, config, names, cancelled), []
 
     count, issues = 0, []
-    for name, path in targets():
-        if cancelled.is_set():
-            raise CancelledError()
-        result = deps.candidate_evidence(name, path, recheck=validate_all)
-        count += 1
-        if validate_all and not result.get("ok"):
-            issues.append({"name": name, "path": str(path),
-                           "error": result.get("error") or "Check incomplete"})
+    for record in inventory(app, config, config, deps=deps)["packages"]:
+        for candidate in record["candidates"]:
+            if cancelled.is_set():
+                raise CancelledError()
+            name, path = record["name"], candidate["path"]
+            result = deps.candidate_evidence(name, path, recheck=True)
+            count += 1
+            if not result.get("ok"):
+                issues.append({"name": name, "path": str(path),
+                               "error": result.get("error") or "Check incomplete"})
     return count, issues
 
 
@@ -316,16 +324,25 @@ def overview(app, config=None, *, deps=None):
                          "message": f"Core checks pending ({len(pending)}). Use Maintenance → Validate All."})
     warnings.extend(reminders)
     availability_report = _availability_from_status(app, config, status)
-    tool_problems = switch_tool_problems(catalog, platform_name(app),
-                                         {name: item["status"] for name, item in results.items()})
-    problems = switch_problems(catalog, config, tool_problems)
+    problems = switch_tool_problems(catalog, platform_name(app),
+                                    {name: item["status"] for name, item in results.items()})
     issues = {}
     for key in availability_report["unavailable"] + availability_report["unchecked"]:
         group, role = key.split(".", 1)
-        name = (catalog.features[role]["name"] if group == "feature"
-                else catalog.languages[group]["name"])
-        reasons = issues.setdefault(name, [])
         reason = problems.get(key, "Unavailable")
+        if group == "feature":
+            feature = catalog.features[role]
+            name = feature["name"]
+            for parent in feature.get("requires", []):
+                if not config["features"][parent]:
+                    reason = "Enable " + catalog.features[parent]["name"]
+                    break
+        else:
+            # On-demand formatting follows its server. Turning that server off is intentional.
+            if any(not config["languages"][group][parent] for parent in catalog.component_requires(group, role)):
+                continue
+            name = catalog.languages[group]["name"]
+        reasons = issues.setdefault(name, [])
         if reason not in reasons:
             reasons.append(reason)
     python = status.get("python") or {}

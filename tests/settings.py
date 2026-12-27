@@ -293,16 +293,28 @@ class SettingsUITests(unittest.TestCase):
         ui.section = 2
         rows = ui.rows()
         self.assertEqual(sum(row["kind"] == "preview" for row in rows), len(EXPECTED))
-        self.assertEqual(sum(row["kind"] == "feature" for row in rows), 5)
+        self.assertFalse(any(row["kind"] == "feature" for row in rows))
         self.assertEqual(rows[-1]["kind"], "typst_save_only")
         self.assertIn(".docx  Word document", [row.get("label") for row in rows])
+
+    def test_checking_is_visible_without_showing_unverified_counts(self):
+        ui = renorm_settings_ui.SettingsUI(self.app())
+        ui._checking = mock.Mock()
+        for section in ("1", "5"):
+            ui._handle(section)
+            ui.prompt = FakePrompt(height=16, width=48)
+            ui._draw()
+            output = " ".join(line[2] for line in ui.prompt.lines)
+            self.assertIn("Checking language tools", output)
+            self.assertNotIn("Not checked", output)
+            self.assertNotIn("2/2 on", output)
 
     def test_workspace_switches_are_view_only_and_languages_expand_on_click(self):
         fake, app = self.workspace()
         ui = renorm_settings_ui.SettingsUI(app)
         ui._handle("3")
-        self.assertEqual(next(row["note"] for row in ui.rows()
-                              if row.get("key") == "image_preview"), "Built in")
+        self.assertEqual(len(renorm_settings_ui.SECTIONS), 5)
+        self.assertEqual(ui.rows()[0]["kind"], "preview")
         ui._handle("5")
         ui.prompt = FakePrompt(height=16, width=48)
         ui._draw()
@@ -321,7 +333,7 @@ class SettingsUITests(unittest.TestCase):
         path = self.config / "config.json"
         path.write_text('{"version":2}')
         ui = renorm_settings_ui.SettingsUI(self.app())
-        ui._handle("6")
+        ui._handle("5")
         self.assertTrue(ui.switch_error)
         self.assertFalse(ui.rows())
         ui._handle(" ")
@@ -555,14 +567,14 @@ class SettingsUITests(unittest.TestCase):
         ui._handle("3")
         rows = ui.rows()
         self.assertEqual([row["heading"] for row in rows if row.get("heading")],
-                         ["Preview features", "Preview defaults", "Refresh behavior"])
+                         ["Preview defaults", "Refresh behavior"])
         for width in (48, 82):
             for index, row in enumerate(rows):
                 ui.prompt = FakePrompt(height=12, width=width)
                 ui.row = index
                 ui._draw()
                 headers = {y for y, x, text, role in ui.prompt.lines
-                           if text in ("Preview features", "Preview defaults", "Refresh behavior")}
+                           if text in ("Preview defaults", "Refresh behavior")}
                 for hit in ui.hits[len(renorm_settings_ui.SECTIONS):]:
                     self.assertNotIn(hit[0], headers)
                     self.assertLess(hit[0], ui.prompt.height - 3)

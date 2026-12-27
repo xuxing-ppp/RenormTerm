@@ -63,6 +63,11 @@ class Catalog:
                    for tool in feature.get("tools", [])}
                 | components | set(self.mason) | runtime)
 
+    def automatic_components(self, identifier):
+        """Built-in services started on file open or save by the starter editor."""
+        return {role: tools for role, tools in self.languages[identifier]["components"].items()
+                if role in ("lsp", "linter")}
+
     def component_meta(self, identifier, role):
         language = self.languages.get(identifier) or {}
         return dict((language.get("component_meta") or {}).get(role) or {})

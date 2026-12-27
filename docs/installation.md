@@ -839,10 +839,19 @@ into your own directory, reopen and use the restore commands.
 5. Reopen your workspace. In a source file run `:checkhealth vim.lsp` to
    check language services. Restoring your repository leaves local Settings intact.
 
-Use **Settings → Languages** for built-in language choices and
-**Packages** to select Private or Shared and review installations.
-The starter still uses `managed = true` for tools supplied through Manager.
-Those entries follow Manager's verified bindings and enabled components.
+**Packages → Language Tools** lists the built-in options. Choose Private or
+Shared here. You can customize or replace any ordinary language server in
+`editor/tools.lua`. Keep Tinymist out of this file. RenormTerm manages it for
+Typst preview and navigation.
+
+With `managed = true`, a starter entry uses the verified Manager command and
+follows **Settings → Languages** for automatic startup. You can edit its
+`config` or `args` and keep this behavior. When replacing a server, remove
+its old declaration or turn off the corresponding built-in service to avoid
+running two clients. Personal servers manage their own startup. In Python,
+Ruff can start separately from Pyright. Inspect clients with
+`:checkhealth vim.lsp` in the file you are editing.
+
 To use personal Mason instead, replace the entry in your existing list.
 
 ```lua

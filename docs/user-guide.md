@@ -198,10 +198,9 @@ last SSH logout for disconnected jobs to keep running. See
 Editable text files—including Markdown, HTML, RST, TeX, Org, RTF, CSV and
 Typst—open in the editor with Enter, double-click or file search. DOCX, PPTX,
 ODT, EPUB and XLSX follow Preview Settings. PDFs and images open in their
-optional viewer when the corresponding feature is enabled. Markdown preview is
-part of the core workspace. Enable **PDF Preview**, **Image Preview**,
-**Typst Static Preview**, **Typst Live Preview** and **Extended Document
-Preview** independently in **Settings → Preview**.
+viewer on demand. Markdown preview is part of the core workspace.
+Use **Settings → Preview** to choose per-format defaults and Typst refresh
+behavior. Check viewer dependencies in **Manager → Packages**.
 
 | Shortcut | Behavior |
 | --- | --- |
@@ -233,24 +232,23 @@ confirmation. Preferences are global and written atomically.
 
 ### Supported viewers
 
-- **PDF** uses TermPDF and requires **PDF Preview**. A PDF opens directly.
-- **Images** use timg on Ubuntu and the built-in AppKit viewer on macOS; enable
-  **Image Preview**. In an image viewer, `+`/`=` and `-` zoom, arrows pan, `0`
+- **PDF** opens directly in TermPDF.
+- **Images** use timg on Ubuntu and the built-in AppKit viewer on macOS. In an image viewer, `+`/`=` and `-` zoom, arrows pan, `0`
   fits, `1` shows original size, `r` reloads, and the mouse wheel zooms.
   `q`, `b c` or Esc closes the viewer.
 - **Markdown** opens in a read-only pane with scrolling and `/` search. Saving
   the source refreshes it; scroll position and cursor are restored on reopen.
-- **Typst static PDF preview** requires **Typst Static Preview** and uses the
+- **Typst static PDF preview** uses the
   Typst CLI with TermPDF. `p p` compiles the source into a temporary PDF. Saving
   the source or an imported `.typ` file under the project root recompiles it
   automatically; the viewer reloads atomically without losing position or zoom.
-- **Typst live PDF preview** requires **Typst Live Preview** and uses Tinymist
+- **Typst live PDF preview** uses Tinymist
   with TermPDF. `p l` updates as you type (or on save when Settings sets Typst
   live-preview refresh to **On save**) and retains the last valid rendering
   after errors. It never switches automatically to static compilation. With the
   Typst Language Server component disabled, live preview starts a preview-only
   Tinymist service and releases it after the last live preview closes.
-- **Extended Document Preview** requires **Extended Document Preview** and uses
+- **Extended Document Preview** uses
   Pandoc to convert DOCX, PPTX, ODT, EPUB, XLSX, HTML, RST, TeX, Org, RTF, CSV
   and Typst to Markdown or PDF where supported. Typst-to-Markdown conversion
   requires a Pandoc build with its Typst reader; converted PDF output also uses
@@ -313,8 +311,7 @@ If a position has no mapping, click another position immediately. Rapid
 clicks can produce a late jump. See [Troubleshooting](troubleshooting.md#a-document-preview-fails).
 
 Use `c c`, `:IdeCompile [file]` or the tree context menu to compile a Typst
-document with the Typst CLI. Enable the **Compiler** component in
-**Settings → Languages → Typst**. Compilation is independent of every preview feature and does
+document with the Typst CLI. Compilation runs on demand and does
 not require Tinymist, TermPDF or Pandoc. The PDF is written beside the source
 with the same name. If the source buffer has unsaved changes, RenormTerm offers
 **Save and Compile** or **Cancel**. RenormTerm asks before replacing an existing
@@ -430,7 +427,7 @@ verified compatible; it never switches Providers automatically. When both
 Providers are unavailable there is no reminder claiming a usable alternative.
 
 Overview shows how many required tools are compatible. It lists affected
-features and languages with the missing, incompatible or unchecked tools. Change their switches in [Settings](#settings).
+features and languages with the missing, incompatible or unchecked tools. See [Settings](#settings) for automatic language services.
 Opening Manager and pressing `r` automatically check required tools that lack
 a reusable result for the current environment. **Not checked** means the check
 is incomplete. An unused installation may stay in that state. **Uninstalled**
@@ -526,10 +523,10 @@ edits the target.
 Open `renorm settings` or use workspace shortcut `,` for a floating pane.
 Preferences live in `${XDG_CONFIG_HOME:-$HOME/.config}/renormterm/settings.json`.
 
-Built-in switches use the existing `config.json` next to that file. To change
+Language switches use the existing `config.json` next to that file. To change
 these switches, close all workspaces and persistent terminals, then run
 `renorm settings`. Changes save immediately and take effect on the next start.
-**On** enables a feature once its tools are available. See **Manager → Overview**
+**On** allows the built-in service to start when its tools are available. See **Manager → Overview**
 for problems and **Packages** for installation choices. Changing a switch
 leaves packages, providers and your personal Lua untouched.
 
@@ -542,8 +539,8 @@ leaves packages, providers and your personal Lua untouched.
   promotes any open temporary tab. Reopen the file tree to apply Follow
   current file (off), Show hidden files (off) and Show gitignored files
   (on). Temporary tree toggles leave these defaults and searches unchanged.
-- **Preview** groups viewer switches under **Preview features**, per-format
-  methods under **Preview defaults** and Typst live refresh under
+- **Preview** sets per-format methods under **Preview defaults** and
+  Typst live refresh under
   **Refresh behavior** (`On change` or `On save`).
 - **Workspace** sets the global prefix for the next connection. Choose
   Ctrl-r, Ctrl-g, Ctrl-b or F8. Other clients keep their own keys. Choosing
@@ -551,21 +548,39 @@ leaves packages, providers and your personal Lua untouched.
   Shortcut hint delay controls both Space and workspace menus. Choose
   0, 250 (default), 500 or 1000 ms. Commands run immediately. Restart the
   workspace to apply a new delay. Reconnecting keeps the current delay.
-- **Languages** groups the built-in language server (LSP), formatter, linter
-  and compiler switches. Enter or click to expand a language. Space on the
-  heading toggles the available components together. Mixed means some are
-  on and others off. Space on a mixed group enables the available components. Personal Lua may change which servers
-  run. Use `:checkhealth vim.lsp` in a source file to see actual clients.
-- **Integrations** controls persistent terminals, Git and GitHub.
+- **Languages** controls built-in services that start automatically when
+  opening or saving files. Enter or click expands a language. Space on its
+  heading toggles available items together. **Mixed** means only some are
+  enabled. Space on a mixed group enables the remaining available items.
+  Python's Ruff checks can run even with Pyright off. Formatting through a
+  language server requires that server to be running.
 
-Dimmed switches keep their saved preference, even during a group change or
-reset. Select a dimmed row to see the reason. Check missing or incompatible
-tools in **Manager → Packages**. For **Not checked**, run **Manager → Maintenance
-→ Validate All** in the same terminal. If the row names another switch, enable
-that prerequisite first. A saved On preference applies again when the tools
-are usable on the next workspace start.
+Standalone Settings checks these tools in the background on open and on `r`.
+**Checking…** clears when the results arrive. Valid checks are reused. Inside
+a workspace, Languages shows that workspace's tool availability read-only.
+Dimmed items keep their saved preference through group changes and resets.
+Expand to see the reason. Check missing tools in **Manager → Packages**.
+For a persistent **Not checked**, try **Maintenance → Validate All**.
 
-Use `1`–`6` to choose a section, Up/Down to select a row, and Left/Right or
+**Packages → Language Tools** lists the built-in choices. Customize or replace
+ordinary servers in [editor/tools.lua](installation.md#plugins-and-language-tools).
+Personal servers have their own startup rules. Tinymist is reserved for Typst
+preview and navigation. Run `:checkhealth vim.lsp` in a source file to see which
+clients actually attached.
+
+Viewers, Git and GitHub integrations, persistent terminals, formatting and
+compilation run on demand. A persistent terminal can keep running after you
+leave it. Earlier explicit choices for these features are preserved. If you
+previously disabled PDF preview or Typst compilation, close workspaces and
+persistent terminals and restore just the setting you need on an existing
+installation. These commands leave packages untouched.
+
+```sh
+renorm manage install --feature pdf_preview=on
+renorm manage install --component typst:compiler=on
+```
+
+Use `1`–`5` to choose a section, Up/Down to select a row, and Left/Right or
 Space to change values. Press `r` to reload preferences, switches and tool
 status. Use `R` to reset the current setting or choose a wider reset. Section resets affect only the selected type of setting. Resetting
 all preferences preserves built-in switches. Esc returns to navigation and

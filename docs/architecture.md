@@ -275,12 +275,14 @@ directories are preserved rather than deleted.
 
 RenormTerm Settings presents two independent stores. `renorm_settings` owns
 validation, migration and atomic writes of preferences in `settings.json`.
-Neovim reads those preferences directly. Built-in switches in Preview,
-Languages and Integrations edit `config.json` through the shared
-`renorm_manager.save_configuration` service with the original snapshot,
-maintenance lock and idle checks. The Settings worker reads the configured
-providers' existing evidence only when a switch section is viewed. Changes
-recheck the affected tools through the same resolver without running probes.
+Neovim reads those preferences directly. Languages edits automatic LSP
+and linter choices in `config.json` through `renorm_manager.save_configuration`
+with the original snapshot, maintenance lock and idle checks. On open and
+refresh, standalone Settings checks only the configured leading candidates
+for those roles and their runtime prerequisites, including disabled choices.
+It shares Manager's background validation and reuses valid evidence. Inside
+a workspace Settings reads the current execution plan without resolving tools.
+Saves recheck affected tools through the resolver without running probes.
 Unavailable switches retain user intent. This UI rule leaves the configuration
 format, CLI and execution plan unchanged. Each reset affects one store only.
 Settings never manages package state. The single persisted Theme preference drives the Python TUI palette,
