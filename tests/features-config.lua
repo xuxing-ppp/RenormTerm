@@ -1,33 +1,19 @@
--- Real configuration-consumption checks for the Neovim editor.
--- Run from tests/workspace-ui.sh with NVIM_APPNAME=renormterm/nvim and a
--- temporary XDG_CONFIG_HOME. The script writes, corrupts and removes the
--- authoritative RenormTerm config.json and checks the consumed behaviour.
-
+-- Exercise the execution plan independently of Manager preferences.
 local features = require("renorm.features")
-local config_path = features.config_path()
-local directory = vim.fn.fnamemodify(config_path, ":h")
-vim.fn.mkdir(directory, "p", 493)
-
-local catalog_path = (vim.env.RENORM_ROOT or "") .. "/deps/catalog.json"
+local config_path = vim.fn.stdpath("state") .. "/features-test.json"
+assert(vim.env.RENORM_PLAN == config_path)
+local catalog_path = vim.env.RENORM_ROOT .. "/deps/catalog.json"
 local catalog = vim.json.decode(table.concat(vim.fn.readfile(catalog_path), "\n"))
-local context = assert(vim.env.RENORM_VALIDATION_CONTEXT,
-  "the feature fixture requires the pre-init validation context")
-local status_path = assert(vim.env.RENORM_STATE) .. "/validation/" .. context .. ".json"
-local data_dir = assert(vim.env.RENORM_DATA)
-local bindings = assert(vim.env.RENORM_TEST_BINDINGS,
-  "the feature fixture requires the selected execution bindings")
-local approved = vim.json.decode(bindings)
+local tools = {}
+for _, name in ipairs({ "ruff", "taplo" }) do
+  local path = vim.fn.exepath(name)
+  assert(path ~= "", name .. " is required for the formatting test")
+  tools[name] = { available = true, command = path }
+end
 local serial = 0
 
 local function base_config()
-  local config = {
-    version = 2,
-    preset = "custom",
-    features = {},
-    languages = {},
-    dependencies = { overrides = {} },
-    python = { mode = "auto", path = nil },
-  }
+  local config = { features = {}, languages = {} }
   for _, feature in ipairs(catalog.features or {}) do
     config.features[feature.id] = false
   end
@@ -40,43 +26,14 @@ local function base_config()
   return config
 end
 
-local function write_validation(config)
-  local features_activation, components_activation = {}, {}
-  for _, feature in ipairs(catalog.features or {}) do
-    features_activation[feature.id] = (config.features or {})[feature.id] ~= false
-  end
-  for _, language in ipairs(catalog.languages or {}) do
-    components_activation[language.id] = {}
-    local configured = (config.languages or {})[language.id] or {}
-    for role in pairs(language.components or {}) do
-      components_activation[language.id][role] = configured[role] ~= false
-    end
-  end
-  vim.fn.writefile({ vim.json.encode({
-    version = 3,
-    config = vim.fn.sha256(table.concat(vim.fn.readfile(config_path), "\n")),
-    context = context,
-    environment = {},
-    targets = {},
-    approved = approved,
-    reasons = {},
-    platform = vim.uv.os_uname().sysname == "Darwin" and "darwin" or "linux",
-    features = features_activation,
-    components = components_activation,
-    activation = {
-      features = features_activation,
-      components = components_activation,
-      overrides = (config.dependencies or {}).overrides or {},
-    },
-  }) }, status_path)
-end
-
 local function write(config)
   serial = serial + 1
-  if config then config.note = string.rep("x", serial) end
-  vim.fn.writefile({ config and vim.json.encode(config) or "{ invalid" }, config_path)
-  if config then write_validation(config) end
-  vim.uv.sleep(20) -- keep the mtime/size cache key distinct
+  local plan = config and {
+    schema = 6, serial = serial, tools = tools, commands = {}, aliases = {}, reasons = {},
+    features = config.features, configured_features = config.features,
+    components = config.languages, configured_components = config.languages,
+  }
+  vim.fn.writefile({ plan and vim.json.encode(plan) or "{ invalid" }, config_path)
 end
 
 local function status()
@@ -92,19 +49,14 @@ end
 
 assert(not vim.uv.fs_stat(config_path), "fixture config must start absent")
 assert(status() == "missing", "missing config must be reported as missing")
-assert(features.enabled("pdf_preview") == true, "missing config keeps legacy enabled behaviour")
-assert(features.language("python", "lsp") == true, "missing config keeps legacy language behaviour")
-assert(features.component("python", "formatter") == true, "missing config keeps legacy component behaviour")
-assert(features.lsp_servers() == nil, "missing config keeps the legacy default server set")
-assert(features.executable("ruff") == data_dir .. "/commands/ruff",
-  "checked Ruff binding was not ready before plugins loaded")
-assert(features.executable("taplo") == data_dir .. "/commands/taplo",
-  "checked Taplo binding was not ready before plugins loaded")
+assert(not features.enabled("pdf_preview") and not features.language("python", "lsp"))
+assert(not features.component("python", "formatter") and vim.tbl_isempty(features.lsp_servers()))
+assert(not features.executable("ruff") and not features.executable("taplo"))
 
 local disabled = base_config()
 write(disabled)
 assert(status() == "ok", "valid config must be reported as ok")
-assert(features.config_path() == directory .. "/config.json", "authoritative path mismatch")
+assert(features.executable("ruff") == tools.ruff.command and features.executable("taplo") == tools.taplo.command)
 assert(features.enabled("pdf_preview") == false, "disabled feature remained enabled")
 assert(features.language("python", "lsp") == false, "disabled language component remained enabled")
 assert(vim.tbl_isempty(features.lsp_servers() or {}), "disabled components enabled LSP servers")
@@ -118,7 +70,7 @@ assert(vim.tbl_isempty(features.lsp_servers() or {}), "damaged config silently e
 
 vim.fn.delete(config_path)
 assert(status() == "missing", "missing config was not restored")
-assert(features.enabled("pdf_preview") == true, "missing config did not restore legacy behaviour")
+assert(not features.enabled("pdf_preview"), "missing plan enabled preview")
 
 -- Representative preview features are consumed through the same config.
 local preview = require("renorm.preview")
@@ -218,7 +170,7 @@ assert(#conform.list_formatters(0) > 0, "enabled formatter was not resolved")
 local legacy_toml = base_config()
 legacy_toml.languages.toml = { lsp = true }
 write(legacy_toml)
-assert(features.language("toml", "formatter"), "legacy TOML config lost its formatter")
+assert(not features.language("toml", "formatter"), "missing TOML formatter was enabled")
 legacy_toml.languages.toml = { lsp = true, formatter = false }
 write(legacy_toml)
 assert(not features.language("toml", "formatter"), "explicit TOML formatter false was overridden")
@@ -227,8 +179,7 @@ for _, identifier in ipairs({ "c", "json", "typst" }) do
   local legacy = base_config()
   legacy.languages[identifier] = { lsp = true }
   write(legacy)
-  assert(features.language(identifier, "formatter"),
-    "legacy " .. identifier .. " config lost its LSP formatter")
+  assert(not features.language(identifier, "formatter"), "missing " .. identifier .. " formatter was enabled")
   legacy.languages[identifier].formatter = false
   write(legacy)
   assert(not features.language(identifier, "formatter"),
@@ -284,8 +235,8 @@ local function toml_case(enabled)
   return before, after, notices
 end
 
-local before, after = toml_case(true)
-assert(before ~= after, "cf did not format enabled TOML")
+local before, after, warnings = toml_case(true)
+assert(before ~= after, "cf did not format enabled TOML " .. vim.inspect(warnings))
 assert(after:find("key = 1", 1, true), "Taplo formatter output was not applied")
 local before_off, after_off, notices = toml_case(false)
 assert(before_off == after_off, "disabled TOML formatter fell back to LSP")
@@ -313,8 +264,5 @@ remove(config_path)
 remove(python_file)
 remove(markdown_file)
 remove(typst_file)
-if vim.env.RENORM_FEATURES_DATA then
-  vim.fn.delete(vim.env.RENORM_FEATURES_DATA, "rf")
-end
 print("features config checks passed")
 vim.cmd("qa!")

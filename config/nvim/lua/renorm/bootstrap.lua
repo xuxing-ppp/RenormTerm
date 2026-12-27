@@ -10,7 +10,7 @@ local function receipt(name)
 end
 
 local function unavailable_plugins()
-  local lock = vim.json.decode(table.concat(vim.fn.readfile(vim.env.RENORM_CONFIG .. "/lazy-lock.json"), "\n"))
+  local lock = require("renorm.plugins").lock
   local names = {}
   for name, spec in pairs(lock) do
     local result = vim.system({ "git", "-C", vim.env.RENORM_DATA .. "/lazy/" .. name, "rev-parse", "HEAD" },

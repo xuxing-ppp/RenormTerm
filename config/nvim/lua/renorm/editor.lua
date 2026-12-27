@@ -32,44 +32,18 @@ function M.setup()
       end
     end,
   })
-  local public_defaults = {
-    formatterMode = "typstyle",
-    exportPdf = "never",
-    outputPath = require("renorm.preview").export_dir() .. "/$dir/$name",
-  }
-  local toolcfg = require("renorm.toolcfg")
+  local features = require("renorm.features")
+  local cmd = features.lsp_command("tinymist")
   vim.lsp.config("tinymist", {
     root_dir = require("renorm.project").root(),
-    settings = toolcfg.lsp_settings("tinymist", public_defaults) or public_defaults,
+    settings = {
+      formatterMode = "typstyle",
+      exportPdf = "never",
+      outputPath = require("renorm.preview").export_dir() .. "/$dir/$name",
+    },
+    cmd = cmd and { cmd } or nil,
   })
-  for _, server in ipairs({
-    "pyright", "lua_ls", "bashls", "jsonls", "texlab",
-  }) do
-    local current = vim.lsp.config[server]
-    local defaults = type(current) == "table" and type(current.settings) == "table"
-      and current.settings or {}
-    local settings = toolcfg.lsp_settings(server, defaults)
-    if settings then vim.lsp.config(server, { settings = settings }) end
-  end
-  toolcfg.notify_warnings()
-  vim.lsp.config("ruff", { on_attach = function(client) client.server_capabilities.hoverProvider = false end })
-  vim.lsp.config("clangd", { filetypes = { "c", "cpp", "objc", "objcpp", "cuda" },
-    cmd = { "clangd", "--enable-config" } })
-  local features = require("renorm.features")
-  local servers = features.lsp_servers() or { "bashls", "clangd", "jsonls", "lua_ls", "marksman", "pyright",
-    "ruff", "taplo", "tinymist" }
-  local enabled = {}
-  for _, server in ipairs(servers) do
-    local cmd = features.lsp_command(server)
-    if cmd then
-      local current = vim.lsp.config[server] or {}
-      local arguments = type(current.cmd) == "table" and current.cmd or {}
-      local extra = server == "jsonls" and { "--stdio" } or vim.list_slice(arguments, 2)
-      vim.lsp.config(server, { cmd = vim.list_extend({ cmd }, extra) })
-      enabled[#enabled + 1] = server
-    end
-  end
-  vim.lsp.enable(enabled)
+  if cmd and features.language("typst", "lsp") then vim.lsp.enable("tinymist") end
   require("renorm.tinymist").setup()
 
   vim.api.nvim_create_autocmd("FileType", {

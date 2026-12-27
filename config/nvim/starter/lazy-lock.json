@@ -1,0 +1,22 @@
+{
+  "blink.cmp": {
+    "branch": "main",
+    "commit": "78336bc89ee5365633bcf754d93df01678b5c08f"
+  },
+  "conform.nvim": {
+    "branch": "master",
+    "commit": "016802de402556da54c36bd7359b441266b01cdd"
+  },
+  "gitsigns.nvim": {
+    "branch": "main",
+    "commit": "ea38d317af34f8ffcfbaf0f0dcc1471736661a4c"
+  },
+  "mini.pairs": {
+    "branch": "main",
+    "commit": "e332261859814c307e72458222070f84b6d6f4e8"
+  },
+  "nvim-lint": {
+    "branch": "master",
+    "commit": "6bf29b9dbdad60b38b489b23309c22ba6d4c915a"
+  }
+}

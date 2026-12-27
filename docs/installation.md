@@ -701,7 +701,7 @@ to reuse matching private release archives with the same checksum verification.
 Installed size depends on the selected components, providers and tools already
 available on the host. Compatible Shared tools can avoid a second Private copy.
 Features can share dependencies, including TermPDF, and several language tools
-share Node.js and npm. Neovim plugins, parsers, configured Private installations
+share Node.js and npm. Core Neovim plugins, parsers, configured Private installations
 and the bundled Zellij popup live in the private runtime. Manager Overview
 reports storage measured for language tools, optional tools, plugins, core
 runtime, caches and shared releases when present. Install plans report reused
@@ -758,8 +758,8 @@ The default entry is `~/.config/renormterm/editor/init.lua`. With XDG it is
 `${XDG_CONFIG_HOME:-$HOME/.config}/renormterm/editor/init.lua`.
 
 The first editor launch or explicit configuration open creates a commented
-starter only when the entire `editor/` directory is absent. Keep the file
-empty to use no starter settings. Existing directories, Git checkouts and
+starter only when the entire `editor/` directory is absent. To disable the
+starter, empty `init.lua` and use `return {}` in `plugins.lua` and `tools.lua`. Existing directories, Git checkouts and
 symlinks are never seeded. Reopening a workspace uses your saved file, even
 after an application upgrade. Both uninstall modes leave the personal
 directory alone. The neighboring `renormterm/nvim` link belongs to the
@@ -788,10 +788,54 @@ vim.opt_local.expandtab = true
 ```
 
 Keep RenormTerm's Space menu, file tabs, workspace lifecycle and plugin
-manager initialization intact. This entry supports native options, mappings,
-Lua modules and autocommands. A complete external distribution may configure
-the same plugins or intercept workspace actions. Personal plugin installation
-and language tool management have not moved to this entry yet.
+manager initialization intact. A complete external distribution can configure
+the same plugins or intercept workspace actions. Move over one plugin at a time.
+
+#### Plugins and language tools
+
+Save these files together in your personal Git repository. Downloads stay in
+`$XDG_DATA_HOME/renormterm/editor/{lazy,mason}` (normally under `~/.local/share`).
+The first launch copies the installer’s starter plugins locally. Opening a
+workspace does not download missing packages. Existing personal directories
+are never filled in. If you only have `init.lua` from an earlier development
+build, copy the files you want from [the starter](../config/nvim/starter/)
+into your own directory, reopen and use the restore commands.
+
+| Personal file | What to do |
+| --- | --- |
+| `init.lua` | Change options and mappings. This entry runs after workspace setup. |
+| `plugins.lua` | Return Lazy specs. Set `enabled = false` on a plugin to disable it. Add a spec, reopen, then use `:Lazy install`. Use `:Lazy update` to change versions. Review `:Lazy clean` before removing unused downloads. |
+| `lazy-lock.json` | Commit the plugin versions written by Lazy. On a new machine use `:EditorRestorePlugins` to review and restore only declared, locked plugins. New entries without a lock need `:Lazy install`. |
+| `tools.lua` | Declare Mason package names and exact versions. `:EditorRestoreTools` lists missing or mismatched packages and unmet prerequisites before installation. `:Mason` can install or remove packages directly. It never saves declarations or enables a language server for you. |
+
+Reopen after changes or installation. Restore leaves unrelated packages alone.
+The starter still uses `managed = true` for tools supplied through Manager.
+Those entries follow Manager's verified bindings and enabled components.
+To manage a tool yourself, replace its entry with a personal version, for example
+
+```lua
+return {
+  pyright = {
+    version = "1.1.414", bin = "pyright-langserver",
+    requires = { "node", "npm" }, lsp = "pyright",
+    config = { settings = { python = { analysis = { typeCheckingMode = "basic" } } } },
+  },
+}
+```
+
+Here `pyright` is the Mason package, `bin` the installed executable and `lsp`
+the Neovim server name. Without `lsp` no language server starts. Use `args`
+to override the server's arguments. Declare prerequisites in `requires`.
+Install them separately if missing. Local Mason executables must match
+their receipt and version. They never become global shell commands.
+Tinymist stays with the workspace for Typst editing, preview and navigation.
+A replacement formatter can define `:EditorFormat` for the workspace menu.
+
+Trusted project `.lazy.lua` specs and local Lua imports are checked with the
+personal list. A core plugin conflict stops that list before loading.
+Remove the conflicting entry or dependency and restart. Package-embedded
+specs are disabled. Only run trusted plugins and Lua, which can execute
+arbitrary code.
 
 If the file contains a syntax or runtime error, startup reports its path.
 Earlier Lua changes can still be active. From a terminal outside the workspace
@@ -804,10 +848,10 @@ personal Lua. Resetting Settings leaves this directory untouched.
 
 Tools with native public configuration keep their own discovery rules and
 project precedence. RenormTerm preserves the real HOME and XDG configuration
-root for tool processes and does not copy these files. Tools without automatic
-user-level discovery use one small read-only bridge when a native explicit
-configuration parameter or LSP settings interface makes that practical. Bridge
-paths below are RenormTerm conventions, not upstream auto-discovery.
+root for tool processes. It no longer imports global LSP settings files or
+a global markdownlint configuration. Configure the server in `tools.lua`.
+The starter runs markdownlint from the project root with `--no-globs` to
+limit diagnostics and fixes to the current file.
 
 | Tool | Public path | Reading |
 |---|---|---|
@@ -818,21 +862,6 @@ paths below are RenormTerm conventions, not upstream auto-discovery.
 | chktex | `~/.chktexrc` or `$XDG_CONFIG_HOME/chktexrc` | Native. |
 | shfmt | `~/.editorconfig` and project `.editorconfig` | Native EditorConfig. |
 | clangd | `$XDG_CONFIG_HOME/clangd/config.yaml`, `~/.clang-format` | Native after RenormTerm enables `--enable-config`; `.clang-format` was already native. |
-| markdownlint-cli2 | `${XDG_CONFIG_HOME}/markdownlint-cli2/markdownlint-cli2.jsonc` | RenormTerm uses `--config` as the base and `--no-globs` for per-buffer diagnostics and formatting. Only workspace-root markdownlint configuration overrides it; subdirectory configuration files are not applied to individual buffers. |
-| Pyright | `${XDG_CONFIG_HOME}/pyright/settings.json` | RenormTerm sends whitelisted public `python.analysis` and `pyright` LSP settings; project configuration keeps native precedence. |
-| LuaLS | `${XDG_CONFIG_HOME}/lua-language-server/settings.json` | RenormTerm sends public `Lua` LSP settings; workspace `.luarc` keeps native precedence. |
-| BashLS | `${XDG_CONFIG_HOME}/bash-language-server/settings.json` | RenormTerm sends public `bashIde` editing settings; `shellcheckPath` and `shfmt.path` are excluded. |
-| JSON LS | `${XDG_CONFIG_HOME}/vscode-json-language-server/settings.json` | RenormTerm sends public `json` and `http` settings; `provideFormatter` stays fixed. |
-| TexLab | `${XDG_CONFIG_HOME}/texlab/settings.json` | RenormTerm sends public `texlab` editing settings; build, forward-search, formatter process, chktex process and root overrides are excluded. |
-| Tinymist | `${XDG_CONFIG_HOME}/tinymist/settings.json` | RenormTerm sends whitelisted editing settings; export and preview bindings stay fixed. |
-
-Taplo has no automatic public user configuration; its native project
-`.taplo.toml`/`taplo.toml` remains unchanged. LSP bridge JSON files are strict
-JSON objects read at server start. Missing or valid files are silent; malformed
-files leave defaults effective, and all bridge warnings are aggregated into one
-startup notification. Unsupported keys are ignored. These files never change
-commands, environment, roots or initialization options. No RenormTerm private
-tool configuration is provided.
 
 Temporary file tabs are enabled by default. Run `:IdeFileTabs persistent` to
 open files permanently; `:IdeFileTabs preview` restores the default and

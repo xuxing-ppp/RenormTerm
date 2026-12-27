@@ -32,10 +32,12 @@ python3 -B tests/unicode-display.py
 the Settings UI/PTY smoke test. `bash tests/user-config.sh` requires the
 installed editor runtime and checks personal template creation, file and link
 preservation, native Lua and filetype settings, pairing, unsaved buffers,
-configuration errors, and maintenance and browser isolation. `tests/tool-config.lua` checks the
-read-only public external tool settings filter and startup warning aggregation.
-`bash tests/markdownlint-config.sh` requires the installed editor runtime and
-validation state and checks `--no-globs` diagnostic safety, workspace-root-only
+configuration errors, and maintenance and browser isolation.
+`python3 -B tests/editor-extensions.py` uses local Git and Mason fixtures to
+check isolated updates, restoration, conflicts, LSP attachment and terminal
+activation. Put StyLua on PATH for the real formatting check.
+`bash tests/markdownlint-config.sh` requires the editor runtime, Node.js
+and markdownlint-cli2. It checks `--no-globs` diagnostic safety, workspace-root-only
 configuration, and manual formatting behavior.
 
 `tests/manager.py` covers the standalone Manager services, derived Overview and

@@ -101,6 +101,7 @@ config/nvim/lua/renorm/compile.lua
 config/nvim/lua/renorm/dialog.lua
 config/nvim/lua/renorm/editor.lua
 config/nvim/lua/renorm/ex.lua
+config/nvim/lua/renorm/extensions.lua
 config/nvim/lua/renorm/features.lua
 config/nvim/lua/renorm/file_tabs.lua
 config/nvim/lua/renorm/files.lua
@@ -119,7 +120,7 @@ config/nvim/lua/renorm/settings.lua
 config/nvim/lua/renorm/sync.lua
 config/nvim/lua/renorm/terminals.lua
 config/nvim/lua/renorm/tinymist.lua
-config/nvim/lua/renorm/toolcfg.lua
+config/nvim/lua/renorm/tools.lua
 config/nvim/lua/renorm/trash.lua
 config/nvim/lua/renorm/truncate.lua
 config/nvim/lua/renorm/welcome.lua
@@ -127,6 +128,9 @@ config/nvim/lua/renorm/workspace.lua
 config/nvim/markdown-preview.lua
 config/nvim/preview-formats.json
 config/nvim/starter.lua
+config/nvim/starter/lazy-lock.json
+config/nvim/starter/plugins.lua
+config/nvim/starter/tools.lua
 config/shell/init.bash
 config/shell/init.zsh
 config/shell/rc.bash

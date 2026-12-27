@@ -3,6 +3,10 @@
 -- filetype overrides in after/ftplugin/python.lua. Only use code you trust.
 -- RenormTerm already starts the plugin manager and owns the Space menu.
 
+-- Edit plugins.lua to change pairs, completion, Git signs, formatting or lint.
+-- Edit tools.lua to add language servers. After reopening, review downloads
+-- with :EditorRestorePlugins and :EditorRestoreTools. Save lazy-lock.json in Git.
+
 -- Display and window defaults
 vim.opt.number = true
 vim.opt.cursorline = true

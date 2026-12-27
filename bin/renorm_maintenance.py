@@ -1187,6 +1187,10 @@ def _build_clean_plan(app, running):
     items.extend(_stale_previews(app))
     try:
         plugins = json.loads((app.ROOT / "config/nvim/lazy-lock.json").read_text())
+        # Before first editor launch the offline starter has no personal copy.
+        seed = app.ROOT / "config/nvim/starter/lazy-lock.json"
+        if seed.is_file() and not os.path.lexists(app.CONFIG / "editor"):
+            plugins.update(json.loads(seed.read_text()))
     except (OSError, ValueError) as error:
         notices.append(f"Keep obsolete plugin candidates: locked plugin list is unavailable: {error}")
         plugins = None

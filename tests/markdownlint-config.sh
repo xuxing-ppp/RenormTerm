@@ -1,21 +1,29 @@
 #!/bin/bash
-# Requires the installed editor runtime and its validation state.
+# Requires the installed editor runtime and markdownlint-cli2.
 set -euo pipefail
 
 repo=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 actual_home=$HOME
 runtime=${RENORM_DATA:-$actual_home/.local/share/renormterm/runtime}
-state=${RENORM_STATE:-$actual_home/.local/state/renormterm}
-validation=$(ls -t "$state"/validation/*.json 2>/dev/null | head -1 || true)
-[ -n "$validation" ] || { echo "markdownlint configuration tests need validation state" >&2; exit 1; }
-context=${validation##*/}
-context=${context%.json}
+RT_MARKDOWNLINT=$(command -v markdownlint-cli2)
+export RT_MARKDOWNLINT
+command -v node >/dev/null || { echo "markdownlint-cli2 needs Node.js on PATH" >&2; exit 1; }
+test -x "$RT_MARKDOWNLINT"
+temp=
+trap 'if [[ -n $temp ]]; then rm -rf -- "$temp"; fi' EXIT
 if [[ $(uname -s) == Darwin ]]; then
     temp=$(mktemp -d /private/tmp/rt-markdownlint.XXXXXX)
 else
     temp=$(mktemp -d /tmp/rt-markdownlint.XXXXXX)
 fi
-trap 'rm -rf -- "$temp"' EXIT
+python3 -B - "$temp/plan.json" <<'PYTHON'
+import json, os, sys
+components = {"markdown": {"linter": True, "formatter": True}}
+with open(sys.argv[1], "w") as out:
+    json.dump(dict(schema=6, tools={"markdownlint-cli2": dict(available=True, command=os.environ["RT_MARKDOWNLINT"])},
+                   commands={}, aliases={}, features={}, configured_features={}, reasons={},
+                   components=components, configured_components=components), out)
+PYTHON
 for dir in home data state cache run; do mkdir -p "$temp/$dir"; done
 
 run_nvim() {
@@ -24,11 +32,11 @@ run_nvim() {
     env HOME="$temp/home" XDG_CONFIG_HOME="$config" XDG_DATA_HOME="$temp/data" \
         XDG_STATE_HOME="$temp/state" XDG_CACHE_HOME="$temp/cache" \
         XDG_RUNTIME_DIR="$temp/run" RENORM_ROOT="$repo" RENORM_DATA="$runtime" \
-        RENORM_STATE="$state" RENORM_VALIDATION_CONTEXT="$context" \
+        RENORM_STATE="$temp/state" RENORM_PLAN="$temp/plan.json" \
         RENORM_CACHE="$temp/cache/renormterm" RENORM_PROJECT_ROOT="$project" \
         NVIM_APPNAME=renormterm/nvim PATH="$runtime/commands:$runtime/mason/bin:$PATH" \
         "$@" nvim --headless -i NONE -n -u "$repo/config/nvim/init.lua" \
-        -c "luafile $script" -c 'qa!' 2>&1
+        -c "lua local ok,e=pcall(dofile,'$script'); if not ok then io.stderr:write(e); vim.cmd.cquit() end" -c 'qa!' 2>&1
 }
 
 # Public globs/fix cannot make automatic diagnostics edit another file.
@@ -60,7 +68,7 @@ end, 100)
 assert(reported, "automatic diagnostics did not report target MD009")
 print("markdownlint diagnostic globs safety passed")
 LUA
-run_nvim "$safety/project" "$temp/config-safety" "$safety/check.lua" RT_PROJECT="$safety/project" >"$temp/safety.log"
+run_nvim "$safety/project" "$temp/config-safety" "$safety/check.lua" RT_PROJECT="$safety/project" >"$temp/safety.log" || { cat "$temp/safety.log"; exit 1; }
 cat "$temp/safety.log"
 [ "$(cksum "$safety/project/other.md")" = "$other_before" ]
 
@@ -105,7 +113,7 @@ local trailing = last:find("   $") ~= nil
 assert(trailing == (vim.env.RT_STRICT ~= "1"), "manual formatting did not use workspace-root MD009: " .. tostring(trailing))
 print("markdownlint workspace-root config passed: " .. vim.env.RT_CASE)
 LUA
-    run_nvim "$ws" "$config" "$ws/check.lua" RT_STRICT="$strict" RT_CASE="$name" >"$temp/$name.log"
+    run_nvim "$ws" "$config" "$ws/check.lua" RT_STRICT="$strict" RT_CASE="$name" >"$temp/$name.log" || { cat "$temp/$name.log"; exit 1; }
     cat "$temp/$name.log"
     rg -q "markdownlint workspace-root config passed: $name" "$temp/$name.log"
 }

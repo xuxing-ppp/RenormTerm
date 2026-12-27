@@ -517,7 +517,9 @@ workspace, close the menu to continue editing in the existing editor. Outside
 a workspace, quit the clean Neovim window with `:q` to return to the menu.
 Restart the workspace to load changes. Resetting preferences in `settings.json`
 leaves your personal files intact. See [editor configuration layers](installation.md#editor-configuration-layers)
-for examples and recovery, and [external tool configuration](installation.md#public-external-tool-configuration)
+for examples and recovery. To change pairing or completion, edit `plugins.lua`.
+To add a language server, edit `tools.lua`. See [plugins and language tools](installation.md#plugins-and-language-tools)
+and [external tool configuration](installation.md#public-external-tool-configuration)
 for language tool settings.
 
 Zellij draws a native frame around tiled panes: the focused pane uses the

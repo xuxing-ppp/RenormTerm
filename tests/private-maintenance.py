@@ -150,6 +150,22 @@ class PackageOperationTests(unittest.TestCase):
         self.assertEqual([path.name for path in self.app.DATA.iterdir()
                           if path.name.startswith(installer.ROOT_PREFIX)], [])
 
+    def test_clean_keeps_starter_before_first_launch_and_never_targets_personal_plugins(self):
+        self.app.manifest = lambda: {}
+        seed = self.app.RUNTIME_DATA / "lazy/mini.pairs"
+        personal = self.app.DATA / "editor/lazy/mini.pairs"
+        for path in (seed, personal):
+            (path / ".git").mkdir(parents=True)
+
+        def candidates():
+            return {item["path"] for item in maintenance._build_clean_plan(self.app, inactive())["items"]}
+
+        self.assertNotIn(str(seed), candidates())
+        (self.app.CONFIG / "editor").mkdir()
+        items = candidates()
+        self.assertIn(str(seed), items)
+        self.assertNotIn(str(personal), items)
+
     def test_install_requires_missing_record_and_overwrites_residual_directory(self):
         config = json.loads(json.dumps(self.config))
         config["dependencies"]["providers"]["typst"] = "shared"

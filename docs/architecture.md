@@ -290,15 +290,21 @@ actions reuse the originating editor. Standalone repairs use the same verified
 Neovim command and startup registration as the browser, with `--clean`.
 The maintenance lock is released as soon as the child has been registered.
 
-`renorm.toolcfg` bridges optional public configuration only for tools without
-automatic user-level discovery: markdownlint-cli2 receives a base `--config`
-path with `--no-globs`, and settings-only LSP servers receive strict JSON
-filtered through a small top-level whitelist. Native tool discovery and project
-configuration keep their original precedence. Markdownlint diagnostics and
-manual formatting run from the workspace root and honor only configuration at
-that root, not subdirectory overrides. Malformed LSP bridge JSON is reported in
-one aggregated notification at editor startup. RenormTerm creates no private
-tool configuration and never writes these public files.
+Core plugins are pinned for maintenance and loaded through Neovim’s
+runtime path. The installer also prepares a separate starter set when the
+personal repository is absent. Its seed becomes eligible for cleanup after
+first launch. Interactive Lazy owns only the personal root and lock. The
+preflight expands imports once and checks nested declarations before Lazy
+can merge them. Lazy’s own entry is disabled to protect its help tags.
+
+Interactive Mason uses `editor/mason` with PATH modification disabled.
+`tools.lua` declares intent. Installed package receipts and executable links
+determine which personal commands are available. Only explicit restore
+refreshes the registry for these declarations. For existing Manager packages
+`managed = true` still uses the execution plan. Core maintenance runs in
+another process and never evaluates the personal list. Native tool and project
+configuration discovery is unchanged. Markdown diagnostics and manual fixes
+run from the workspace root with `--no-globs`.
 
 ## Workspace components
 

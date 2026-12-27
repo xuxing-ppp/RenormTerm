@@ -30,20 +30,25 @@ if vim.env.RENORM_BROWSE_RESULT then
 end
 
 vim.opt.rtp:prepend(data .. "/lazy/lazy.nvim")
-require("lazy").setup({
-  spec = require("renorm.plugins"),
-  local_spec = not bootstrap,
-  root = data .. "/lazy",
-  lockfile = vim.env.RENORM_PLUGIN_LOCK or (config .. "/lazy-lock.json"),
+local core = require("renorm.plugins")
+local options = {
+  local_spec = false,
+  pkg = { enabled = false },
   install = { missing = false },
   checker = { enabled = false },
   change_detection = { enabled = false },
   rocks = { enabled = false },
   performance = { rtp = { reset = false } },
-})
-if bootstrap ~= "1" then
-  require("renorm.editor").setup()
+}
+if bootstrap == "1" then
+  options.spec = core.install()
+  options.root = data .. "/lazy"
+  options.lockfile = vim.env.RENORM_PLUGIN_LOCK or (config .. "/lazy-lock.json")
+  require("lazy").setup(options)
+  return
 end
-if not bootstrap then
-  require("renorm.personal").load()
-end
+
+core.start()
+if not bootstrap then require("renorm.personal").setup(options, core.lock) end
+require("renorm.editor").setup()
+if not bootstrap then require("renorm.personal").load() end
