@@ -440,6 +440,7 @@ class ManagerTests(unittest.TestCase):
                     launch.assert_not_called()
 
     def test_settings_switches_round_trip_and_reset_without_package_edits(self):
+        self.patch_resolve(lambda name, policy: decision(name, policy))
         ui = renorm_settings_ui.SettingsUI(self.app)
         ui._handle("5")
         self.assertEqual([r["key"] for r in ui.rows()], list(self.catalog.languages))
@@ -471,10 +472,120 @@ class ManagerTests(unittest.TestCase):
             if key == "5":
                 ui._reset_section()
             else:
-                ui._handle("r")
+                ui.prompt = SimpleNamespace(confirm=lambda *args: "current")
+                ui._handle("R")
         self.assertEqual(renorm_config.load(self.app, self.catalog), self.config)
         self.assertFalse((self.app.CONFIG / "settings.json").exists())
         self.assertFalse(list(self.app.RUNTIME_DATA.iterdir()))
+
+    def test_missing_runtime_blocks_only_the_affected_switch_and_group_reset(self):
+        self.config["languages"]["python"] = dict.fromkeys(self.config["languages"]["python"], False)
+        renorm_config.save(self.app, self.config)
+        statuses = {"node": "uninstalled"}
+        self.patch_resolve(lambda name, policy: decision(name, policy, statuses.get(name, "compatible")))
+        ui = renorm_settings_ui.SettingsUI(self.app)
+        ui._handle("5")
+        ui._handle("\n")
+        with ThreadPoolExecutor(max_workers=1) as worker:
+            ui._refresh_checks(worker)
+            ui._checking.result(timeout=5)
+            ui._refresh_checks(worker)
+        row = ui.rows()[1]
+        self.assertEqual(row["problem"], "Missing: node")
+        ui._mouse_value(row, "on")
+        self.assertIn("Manager", ui.notice)
+        ui._handle("j")
+        ui._handle(" ")
+        self.assertIn("Missing: node", ui.notice)
+        ui._reset_current()
+        self.assertEqual(renorm_config.load(self.app, self.catalog), self.config)
+        ui._handle("k")
+        ui._handle(" ")
+        expected = {"lsp": False, "formatter": True, "linter": True}
+        self.assertEqual(renorm_config.load(self.app, self.catalog)["languages"]["python"], expected)
+        ui._reset_section()
+        self.assertEqual(renorm_config.load(self.app, self.catalog)["languages"]["python"], expected)
+        statuses.clear()
+        ui._handle("r")
+        ui._handle(" ")
+        self.assertTrue(all(ui.switches["languages"]["python"].values()))
+
+    def test_switch_refresh_preserves_enabled_preferences_and_skips_probes(self):
+        self._isolate_public_tools(self.empty_bin)
+        tool = self.empty_bin / "tmux"
+        tool.write_text("#!/bin/sh\nexit 1\n")
+        tool.chmod(0o755)
+        self.config["dependencies"]["providers"]["tmux"] = "shared"
+        renorm_config.save(self.app, self.config)
+        ui = renorm_settings_ui.SettingsUI(self.app)
+        ui._handle("6")
+        with patch("renorm_validation.probe_candidate", side_effect=AssertionError("probe")), \
+                ThreadPoolExecutor(max_workers=1) as worker:
+            for problem in ("Not checked: tmux", "Missing: tmux"):
+                ui._handle("r")
+                ui._refresh_checks(worker)
+                ui._checking.result(timeout=5)
+                ui._refresh_checks(worker)
+                self.assertEqual(ui.rows()[0]["problem"], problem)
+                ui._handle(" ")
+                self.assertIn(problem, ui.notice)
+                self.assertEqual(renorm_config.load(self.app, self.catalog), self.config)
+                tool.unlink(missing_ok=True)
+
+    def test_group_respects_linked_switches_and_rechecks_before_enabling(self):
+        statuses = {}
+        self.patch_resolve(lambda name, policy: decision(name, policy, statuses.get(name, "compatible")))
+        ui = renorm_settings_ui.SettingsUI(self.app)
+        ui._handle("5")
+        ui._handle("j")
+        ui._handle(" ")
+        self.assertFalse(any(ui.switches["languages"]["c"].values()))
+        ui._handle("\n")
+        ui._handle("j")
+        ui._handle("j")
+        ui._handle(" ")
+        self.assertIn("Enable LSP", ui.notice)
+        ui._handle("k")
+        ui._handle("k")
+        ui._handle(" ")
+        self.assertTrue(all(ui.switches["languages"]["c"].values()))
+        ui._handle("3")
+        ui._handle(" ")
+        self.assertFalse(ui.switches["features"]["pdf_preview"])
+        statuses["termpdf"] = "incompatible"
+        ui._handle(" ")
+        self.assertIn("Incompatible: termpdf", ui.notice)
+        self.assertFalse(ui.switches["features"]["pdf_preview"])
+        ui._handle("6")
+        ui._handle("j")
+        ui._handle(" ")
+        self.assertFalse(ui.switches["features"]["git"])
+        self.assertTrue(ui.switches["features"]["github"])
+        ui._set_evidence(renorm_manager.switch_evidence(self.app, ui.switches))
+        self.assertEqual(ui.rows()[2]["problem"], "Enable Git Integration")
+
+    def test_inventory_shows_leading_shared_version_even_if_only_later_copy_works(self):
+        second = self.base / "second"
+        second.mkdir()
+        self._isolate_public_tools(self.empty_bin, second)
+        self.config["dependencies"]["providers"]["typst"] = "shared"
+        first = self.empty_bin / "typst"
+        other = second / "typst"
+        for path in (first, other):
+            path.write_text("#!/bin/sh\nexit 1\n")
+            path.chmod(0o755)
+        with patch.object(renorm_deps.Dependencies, "check", side_effect=lambda name, path:
+                          ("0.1", "too old") if path == first else ("0.15", "")), \
+                patch.object(renorm_deps.Dependencies, "verify"):
+            _, report, packages = renorm_manager.load_display(
+                self.app, self.config, threading.Event(), validate_all=True)
+        typst = packages["by_name"]["typst"]
+        self.assertEqual((typst["path"], typst["version"], typst["status"]),
+                         (str(first), "0.1", "incompatible"))
+        self.assertIsNone(typst["policy"]["target"])
+        self.assertTrue(next(c for c in typst["candidates"] if c["path"] == str(other))["ready"])
+        self.assertIn("Incompatible: typst", report["switch_issues"]["Typst"])
+        self.assertLess(report["checks"]["compatible"], report["checks"]["total"])
 
     def test_settings_respects_activity_and_concurrent_provider_saves(self):
         ui = renorm_settings_ui.SettingsUI(self.app)
@@ -1036,6 +1147,7 @@ class ManagerTests(unittest.TestCase):
             renorm_manager.config_plan(
                 self.app, second.stage, base_snapshot=second.base_snapshot)
         # Reloading discards the stale draft and adopts the saved snapshot.
+        second._prompt = SimpleNamespace(confirm=lambda *args: "discard")
         second._reload_action()
         self.assertFalse(second._dirty())
         self.assertFalse(second.config_conflict)
@@ -1050,6 +1162,7 @@ class ManagerTests(unittest.TestCase):
         previous = ui.base_snapshot
         with patch.object(renorm_config, "snapshot", wraps=renorm_config.snapshot) as read:
             renorm_config.save(self.app, changed)
+            ui._prompt = SimpleNamespace(confirm=lambda *args: "discard")
             ui._reload_action()
             self.assertEqual(read.call_count, 1)
         self.assertEqual(ui.stage, changed)
@@ -1093,6 +1206,15 @@ class ManagerTests(unittest.TestCase):
             first._apply_review()
         saved = renorm_config.load(self.app, self.catalog)
         self.assertNotEqual(second.stage, saved)
+        second._prompt = SimpleNamespace(confirm=lambda *args: "keep")
+        draft = json.loads(json.dumps(second.stage))
+        original = second.base_snapshot
+        second._handle("r")
+        self.assertEqual(second.stage, draft)
+        self.assertEqual(second.base_snapshot, original)
+        self.assertTrue(second._dirty())
+        self.assertTrue(second.config_conflict)
+        second._prompt = SimpleNamespace(confirm=lambda *args: "discard")
         second._reload_action()
         self.assertEqual(second.base_config, saved)
         self.assertEqual(second.base_snapshot, renorm_config.snapshot(self.app))

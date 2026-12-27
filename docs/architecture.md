@@ -278,7 +278,11 @@ validation, migration and atomic writes of preferences in `settings.json`.
 Neovim reads those preferences directly. Built-in switches in Preview,
 Languages and Integrations edit `config.json` through the shared
 `renorm_manager.save_configuration` service with the original snapshot,
-maintenance lock and idle checks. Each reset affects one store only.
+maintenance lock and idle checks. The Settings worker reads the configured
+providers' existing evidence only when a switch section is viewed. Changes
+recheck the affected tools through the same resolver without running probes.
+Unavailable switches retain user intent. This UI rule leaves the configuration
+format, CLI and execution plan unchanged. Each reset affects one store only.
 Settings never manages package state. The single persisted Theme preference drives the Python TUI palette,
 Zellij frame hue and Neovim's `background` when a workspace is opened. Theme
 changes are saved only; an existing workspace keeps its current theme until

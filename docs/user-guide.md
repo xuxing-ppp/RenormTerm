@@ -429,8 +429,8 @@ configured Provider is unavailable and the other Provider is independently
 verified compatible; it never switches Providers automatically. When both
 Providers are unavailable there is no reminder claiming a usable alternative.
 
-Overview lists enabled built-in features or language components that are
-unavailable or still need a check. Change their switches in [Settings](#settings).
+Overview shows how many required tools are compatible. It lists affected
+features and languages with the missing, incompatible or unchecked tools. Change their switches in [Settings](#settings).
 Opening Manager and pressing `r` automatically check required tools that lack
 a reusable result for the current environment. **Not checked** means the check
 is incomplete. An unused installation may stay in that state. **Uninstalled**
@@ -449,7 +449,9 @@ language tools separately. You can cancel before downloading, or retry after
 a partial failure. Use `:messages` for details and `:qa` to return to Manager.
 
 **Packages** lists observed packages and Python Runtime with configured
-Provider, evidence status and version. Space stages a supported Provider change
+Provider, evidence status and version. With multiple Shared copies the first
+copy on PATH determines both status and version, even if a later copy is
+compatible. Open details to compare the paths. Space stages a supported Provider change
 for the selected package. Enter opens package details with configured and
 observed Providers, versions, locations, ownership, usage, dependencies and
 the installation operations eligible for the current Private record:
@@ -499,10 +501,11 @@ a yellow warning that dependent features will be unavailable. Both are shown
 even when both Providers are unavailable, and explicit confirmation still saves
 the complete configuration only. Each draft keeps the configuration snapshot captured when it was loaded; review
 and apply compare that snapshot with the file on disk and reject a stale draft
-with `ConfigChanged` if another Manager or Settings saved first. Press `r` to refresh from
-disk: the snapshot is compared with the edit baseline, an unchanged file keeps
-the pending draft, and a changed file discards the stale draft and adopts the
-new disk configuration with a clean review baseline. A refresh failure keeps
+with `ConfigChanged` if another Manager or Settings saved first. Press `r` to reload.
+Your draft survives a refresh if the saved configuration is unchanged.
+If another window saved changes, choose **Keep draft** (default) to cancel
+the reload or **Discard and reload** to use the saved version. A stale draft
+cannot overwrite the newer configuration. A refresh failure keeps
 the previous state and error evidence for repair; no partial snapshot is
 adopted. Applying takes the common maintenance lock, requires no active
 protected runtime, compares the original configuration snapshot and Python
@@ -539,8 +542,9 @@ leaves packages, providers and your personal Lua untouched.
   promotes any open temporary tab. Reopen the file tree to apply Follow
   current file (off), Show hidden files (off) and Show gitignored files
   (on). Temporary tree toggles leave these defaults and searches unchanged.
-- **Preview** starts with independent viewer switches, followed by default
-  methods per format and Typst live-preview refresh (`On change` or `On save`).
+- **Preview** groups viewer switches under **Preview features**, per-format
+  methods under **Preview defaults** and Typst live refresh under
+  **Refresh behavior** (`On change` or `On save`).
 - **Workspace** sets the global prefix for the next connection. Choose
   Ctrl-r, Ctrl-g, Ctrl-b or F8. Other clients keep their own keys. Choosing
   F8 frees Ctrl-r for redo, Insert-mode registers and shell history.
@@ -549,14 +553,21 @@ leaves packages, providers and your personal Lua untouched.
   workspace to apply a new delay. Reconnecting keeps the current delay.
 - **Languages** groups the built-in language server (LSP), formatter, linter
   and compiler switches. Enter or click to expand a language. Space on the
-  heading toggles the group. Mixed means only some components are on. Space
-  on a mixed group turns them all on. Personal Lua may change which servers
+  heading toggles the available components together. Mixed means some are
+  on and others off. Space on a mixed group enables the available components. Personal Lua may change which servers
   run. Use `:checkhealth vim.lsp` in a source file to see actual clients.
 - **Integrations** controls persistent terminals, Git and GitHub.
 
+Dimmed switches keep their saved preference, even during a group change or
+reset. Select a dimmed row to see the reason. Check missing or incompatible
+tools in **Manager → Packages**. For **Not checked**, run **Manager → Maintenance
+→ Validate All** in the same terminal. If the row names another switch, enable
+that prerequisite first. A saved On preference applies again when the tools
+are usable on the next workspace start.
+
 Use `1`–`6` to choose a section, Up/Down to select a row, and Left/Right or
-Space to change values. Press `r` to reset the current row or `R` for reset
-choices. Section resets affect only the selected type of setting. Resetting
+Space to change values. Press `r` to reload preferences, switches and tool
+status. Use `R` to reset the current setting or choose a wider reset. Section resets affect only the selected type of setting. Resetting
 all preferences preserves built-in switches. Esc returns to navigation and
 `q` closes Settings.
 

@@ -342,6 +342,10 @@ class SettingsUITests(unittest.TestCase):
         ui._change(ui.rows()[1], -1)
         self.assertEqual(ui.data, {"version": 1, "workspace_prefix": "Ctrl+g", "hint_delay": 0})
         ui._handle("r")
+        self.assertEqual(ui.data["hint_delay"], 0)
+        ui.prompt = mock.Mock()
+        ui.prompt.confirm.return_value = "current"
+        ui._handle("R")
         self.assertNotIn("hint_delay", ui.data)
         ui._handle("2")
         for row in ui.rows()[3:]:
@@ -545,6 +549,25 @@ class SettingsUITests(unittest.TestCase):
             0, option[2], option[0], 0, renorm_settings_ui.curses.BUTTON1_CLICKED))
         ui._mouse()
         self.assertFalse(renorm_settings.read(self.config, ROOT)[0]["tab_icons"])
+
+    def test_preview_groups_are_not_selectable_and_scroll_with_the_selection(self):
+        ui = renorm_settings_ui.SettingsUI(self.app())
+        ui._handle("3")
+        rows = ui.rows()
+        self.assertEqual([row["heading"] for row in rows if row.get("heading")],
+                         ["Preview features", "Preview defaults", "Refresh behavior"])
+        for width in (48, 82):
+            for index, row in enumerate(rows):
+                ui.prompt = FakePrompt(height=12, width=width)
+                ui.row = index
+                ui._draw()
+                headers = {y for y, x, text, role in ui.prompt.lines
+                           if text in ("Preview features", "Preview defaults", "Refresh behavior")}
+                for hit in ui.hits[len(renorm_settings_ui.SECTIONS):]:
+                    self.assertNotIn(hit[0], headers)
+                    self.assertLess(hit[0], ui.prompt.height - 3)
+                self.assertTrue(any(role == "selected" and text.startswith("› ")
+                                    for y, x, text, role in ui.prompt.lines))
 
     def test_draw_is_direct_and_mouse_targets_exist(self):
         ui = renorm_settings_ui.SettingsUI(self.app())

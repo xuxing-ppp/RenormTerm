@@ -131,6 +131,14 @@ class ManagerUI:
             self.config_error = str(error)
             return False
         unchanged = loaded[2] == self.base_snapshot
+        if not unchanged and staged is not None and staged != self.base_config:
+            choice = self._prompt.confirm(
+                "Configuration changed elsewhere. Discard your staged changes and reload?",
+                [("keep", "Keep draft"), ("discard", "Discard and reload")], "keep", ("discard",))
+            if choice != "discard":
+                self.config_conflict = True
+                self._set_notice("Draft kept. Press r to review the reload.", "warning")
+                return None
         self._adopt_config(*loaded)
         if unchanged and staged is not None:
             self.stage = staged
@@ -175,8 +183,7 @@ class ManagerUI:
         self.config_conflict = False
 
     def _dirty(self):
-        return (self.config_error is None and self.stage is not None
-                and self.stage != self.base_config)
+        return self.stage is not None and self.stage != self.base_config
 
     def run(self):
         previous = {}
@@ -421,27 +428,24 @@ class ManagerUI:
                 entries.append({"kind": "text", "role": "error", "text": error})
                 return entries + self._configuration_entries()
             warnings = report["warnings"]
+            checks = report["checks"]
             if not any(item["severity"] == "error" or item["code"] == "not-checked"
                        for item in warnings):
                 entries.append({"kind": "text", "role": "success", "text": "Core ready"})
+            entries.append({"kind": "text", "text":
+                            f"{checks['compatible']}/{checks['total']} required tools compatible"})
             for item in warnings:
                 entries.append({"kind": "text", "role": item["severity"], "text": item["message"]})
             if report["reminders"]:
                 entries.append({"kind": "text", "role": "hint",
                                 "text": "Choose in Packages. RenormTerm does not switch Providers automatically."})
-            availability = report["availability"]
-            for key, label in (("unavailable", "Unavailable"), ("unchecked", "Not checked")):
-                if availability[key]:
-                    names = []
-                    for item in availability[key]:
-                        group, role = item.split(".", 1)
-                        names.append(self.catalog.features[role]["name"] if group == "feature"
-                                     else self.catalog.languages[group]["name"] + " " + role.upper())
+            if report["switch_issues"]:
+                entries.append({"kind": "heading", "text": "Optional features"})
+                for label, reasons in report["switch_issues"].items():
                     entries.append({"kind": "text", "role": "warning",
-                                    "text": label + ": " + ", ".join(names)})
-            if availability["unavailable"] or availability["unchecked"]:
+                                    "text": label + " · " + " · ".join(reasons)})
                 entries.append({"kind": "text", "role": "hint",
-                                "text": "See Packages for tools or renorm settings for switches."})
+                                "text": "Tools in Packages · Switches in renorm settings"})
             source = report["source"]
             deployment = report["deployment"]
             python = report["status"].get("python") or {}
@@ -686,7 +690,8 @@ class ManagerUI:
             for candidate in candidates:
                 source = "Private" if candidate.get("source") == "private" else "Shared"
                 entries.append({"kind": "text", "role": "title",
-                                "text": f"{source} ({candidate.get('backend') or 'Provider'})"})
+                                "text": f"{source} ({candidate.get('backend') or 'Provider'})"
+                                + (" · First choice" if candidate["path"] == record["path"] else "")})
                 entries.append({"kind": "text", "text": "  " + "  ·  ".join(filter(None, (
                     str(candidate.get("version") or "Unknown"),
                     "Owner " + (candidate.get("ownership") or "unknown"),
@@ -1295,7 +1300,10 @@ class ManagerUI:
         self.review = None
         previous = self.base_snapshot
         had_draft = self._dirty() or self.config_conflict
-        if not self._reload_config(keep_stage=True):
+        reloaded = self._reload_config(keep_stage=True)
+        if reloaded is None:
+            return
+        if not reloaded:
             self._set_notice("Configuration reload failed: " + self.config_error,
                              "warning")
             return

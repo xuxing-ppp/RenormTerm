@@ -127,6 +127,57 @@ def _availability_from_status(app, config, status):
             "unchecked": unchecked}
 
 
+def switch_evidence(app, config, cancelled=None, *, names=None):
+    """Read selected tools, including those for switches that are currently off."""
+    deps = renorm_deps.Dependencies.display_snapshot(app, cancelled)
+    catalog = deps.catalog
+    if names is None:
+        defaults = catalog.default_config()
+        names = catalog.feature_tools(defaults, platform_name(app)) | catalog.component_tools(defaults)
+    return {name: deps.resolve(name, config, probe=False)["status"]
+            for name in sorted(catalog.runtime_closure(names))}
+
+
+def switch_tool_problems(catalog, platform, statuses):
+    """Explain tool requirements separately from the saved On/Off preference."""
+    evidence = {name: {"ok": status == "compatible"} for name, status in statuses.items()}
+    renorm_validation.check_mason_runtimes(catalog, evidence)
+    # Evaluate even disabled switches, so Settings can explain what would block On.
+    _, _, unavailable = renorm_validation.feature_status(
+        catalog, catalog.default_config(), evidence, platform)
+    problems = {}
+    for key in unavailable:
+        group, role = key.split(".", 1)
+        tools = (catalog.features[role]["tools"] if group == "feature"
+                 else catalog.languages[group]["components"][role])
+        required = catalog.runtime_closure(tools)
+        for status, label in (("uninstalled", "Missing"), ("incompatible", "Incompatible"),
+                              ("not-checked", "Not checked")):
+            names = sorted(name for name in required if statuses.get(name, "not-checked") == status)
+            if names:
+                problems[key] = label + ": " + ", ".join(names)
+                break
+        else:
+            problems[key] = "Dependency unavailable"
+
+    return problems
+
+
+def switch_problems(catalog, config, tool_problems):
+    """Account for prerequisite switches in the proposed configuration."""
+    problems = dict(tool_problems)
+    for key, feature in catalog.features.items():
+        for parent in feature.get("requires", []):
+            if not config["features"][parent]:
+                problems["feature." + key] = "Enable " + catalog.features[parent]["name"]
+    for key, language in catalog.languages.items():
+        for role in language["components"]:
+            for parent in catalog.component_requires(key, role):
+                if not config["languages"][key][parent]:
+                    problems[f"{key}.{role}"] = "Enable " + parent.upper()
+    return problems
+
+
 def _check_installations(app, config, deps, cancelled, validate_all):
     """Check only selected, required tools unless the user requests every copy."""
     from concurrent.futures import CancelledError
@@ -247,7 +298,8 @@ def overview(app, config=None, *, deps=None):
     warnings = []
     catalog = renorm_config.Catalog(app.ROOT)
     missing = set(status.get("missing") or ()) & set(catalog.core)
-    pending = sorted(name for name, item in _status_results(status).items()
+    results = _status_results(status)
+    pending = sorted(name for name, item in results.items()
                      if name in catalog.core and item["status"] == "not-checked")
     missing.difference_update(pending)
     for reminder in reminders:
@@ -264,6 +316,18 @@ def overview(app, config=None, *, deps=None):
                          "message": f"Core checks pending ({len(pending)}). Use Maintenance → Validate All."})
     warnings.extend(reminders)
     availability_report = _availability_from_status(app, config, status)
+    tool_problems = switch_tool_problems(catalog, platform_name(app),
+                                         {name: item["status"] for name, item in results.items()})
+    problems = switch_problems(catalog, config, tool_problems)
+    issues = {}
+    for key in availability_report["unavailable"] + availability_report["unchecked"]:
+        group, role = key.split(".", 1)
+        name = (catalog.features[role]["name"] if group == "feature"
+                else catalog.languages[group]["name"])
+        reasons = issues.setdefault(name, [])
+        reason = problems.get(key, "Unavailable")
+        if reason not in reasons:
+            reasons.append(reason)
     python = status.get("python") or {}
     if python.get("configured_error"):
         warnings.append({
@@ -285,6 +349,8 @@ def overview(app, config=None, *, deps=None):
         "warnings": warnings,
         "reminders": reminders,
         "availability": availability_report,
+        "checks": {"compatible": sum(item["ok"] for item in results.values()), "total": len(results)},
+        "switch_issues": issues,
     }
 
 

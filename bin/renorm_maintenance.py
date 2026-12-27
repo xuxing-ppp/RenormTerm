@@ -116,7 +116,12 @@ class Context:
             providers = ((self.config.get("dependencies") or {})
                          .get("providers") or {})
             configured = self.deps.configured_policy(self.config, name)
+            # The resolver retains the leading candidate even when it cannot run.
+            candidate = next(iter(decision.get("candidates") or ()), {})
+            path = candidate.get("path") or decision["target"]
             self._policies[name] = {
+                "candidate_path": str(path) if path else None,
+                "candidate_version": candidate.get("version"),
                 "name": name,
                 "configured": configured,
                 "provider": configured,
@@ -505,39 +510,16 @@ def _inventory(context, base_config, *, names=None):
         record["duplicate"] = len(candidates) > 1
         record["installed"] = any(item["ready"] for item in candidates)
 
-        provider = resolution["configured"]
-        provider_candidates = [
-            item for item in candidates
-            if (provider == "private" and item["source"] == "private")
-            or (provider == "shared" and item["source"] in ("shared", "system"))
-        ]
         provider_status = resolution["status"]
         record["provider_status"] = provider_status
-
-        display = None
-        if provider_candidates and provider_status != "uninstalled":
-            display = next((item for item in provider_candidates if item["ready"]),
-                           provider_candidates[0])
-        if display is None and provider_status != "uninstalled":
-            display = next((item for item in candidates if item["ready"]), None)
-        if display is None and candidates and provider_status != "uninstalled":
-            display = candidates[0]
+        path = resolution["candidate_path"]
+        display = next((item for item in candidates if item["path"] == path), None)
         if display is not None:
-            record["source"] = display["source"]
-            record["backend"] = display["backend"]
-            record["ownership"] = display["ownership"]
-            record["path"] = display["path"]
-            record["version"] = display["version"]
-            if display.get("size") is not None:
-                record["size"] = display["size"]
-            record["error"] = display.get("error") or ""
-        presence = (observation.get(name) or {}).get("mason") or {}
-        if (not record["version"] or record["version"] == "unavailable"):
-            record["version"] = presence.get("version")
-        if provider_status == "compatible":
-            record["error"] = resolution["error"]
-        elif provider_status != "compatible":
-            record["error"] = resolution["error"]
+            for key in ("source", "backend", "ownership", "size"):
+                record[key] = display.get(key)
+        record["path"] = path
+        record["version"] = resolution["candidate_version"]
+        record["error"] = resolution["error"]
 
         record["unverified"] = provider_status == "not-checked" or (
             not record["installed"] and any(item["unverified"] for item in candidates))
@@ -620,19 +602,8 @@ def _status(context, *, include_python=True):
             installed.add(name)
         observed = context.observed(name)
         candidates = observed.get("candidates", [])
-        target = resolution.get("target")
-        preferred = None
-        if target:
-            preferred = next((item for item in candidates
-                              if _same_install(item["path"], target)), None)
-        if preferred is None:
-            preferred = next((item for item in candidates
-                              if (resolution["configured"] == "private"
-                                  and item["source"] == "private")
-                              or (resolution["configured"] == "shared"
-                                  and item["source"] in ("shared", "system"))), None)
-        if preferred is None:
-            preferred = next((item for item in candidates if item.get("compatible")), None)
+        preferred = next((item for item in candidates
+                          if str(item["path"]) == resolution["candidate_path"]), None)
         entry = {
             "name": name,
             "label": context.deps.mason.get(name, {}).get("label", name),
@@ -685,7 +656,7 @@ def _status(context, *, include_python=True):
                           and context.deps.mason_owned(name, packages)
                           else "user" if path else None),
             "path": str(path or ""),
-            "version": state.get("version"),
+            "version": resolution["candidate_version"],
             "compatible": resolution["status"] == "compatible",
             "alternative": resolution.get("alternative"),
             "error": resolution.get("error") or "",

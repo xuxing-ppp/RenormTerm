@@ -199,8 +199,11 @@ Open Settings with `renorm settings` or the workspace shortcut `,` to configure
 preferences. Close workspaces and persistent terminals before changing built-in
 switches with `renorm settings`. Use **3 Preview** for viewers, **5 Languages**
 for per-language controls and **6 Integrations** for Git, GitHub and persistent
-terminals. Enter expands a language. Space toggles a language or one component.
-Changes save immediately for the next workspace and leave packages untouched.
+terminals. Enter expands a language. Space toggles the available components
+or an individual switch. Dimmed switches keep their saved preference. Check
+the indicated tool in **Manager → Packages** or use **Maintenance → Validate All**
+for unchecked tools. Back in Settings press `r` to reload or `R` for reset options.
+Switch changes save immediately for the next workspace and leave packages untouched.
 
 Reopen the tree for file tree defaults, reconnect for the workspace
 prefix, and restart the workspace for theme and shortcut hint delay changes.

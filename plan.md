@@ -138,7 +138,8 @@ Settings 管理使用偏好和内置功能开关，Manager 管理软件、来源
 #### 界面决定（第七阶段试用修订）
 
 - 在 Settings 修改内置开关。Languages 用 Enter 展开、Space 切换。状态保存在原配置文件，切换不安装软件，重置偏好不覆盖这些开关。暂不即时启停语言服务。在实际文件中用 `:checkhealth vim.lsp` 查看接入的语言服务。
-- Manager 移除 Features。Overview 提醒哪些已开启功能不可用，Packages 显示安装情况。打开或按 `r` 刷新时，后台只补查当前所需且缺少有效结果的工具。Maintenance → Validate All 经确认后复查所有已发现的安装副本，允许取消，不改变软件、来源或执行目标。
+- Settings 的 Preview 分为功能、默认方式、刷新行为。缺少工具、验证未完成或前置功能关闭时，开关置灰并说明原因。整组操作与重置只处理可用项，保留不可用项的原偏好。Settings 读取已有验证结果，不运行工具。两处 `r` 均刷新，Settings 的 `R` 打开重置菜单。
+- Manager 移除 Features，不增加 Attention 页面。Overview 汇总工具兼容数量和受影响功能，Packages 的版本、路径和状态取自相同的首选副本。刷新遇到其他窗口已保存修改时，先询问是否丢弃草稿，默认保留。打开或按 `r` 刷新时，后台只补查当前所需且缺少有效结果的工具。Maintenance → Validate All 经确认后复查所有已发现的安装副本，允许取消，不改变软件、来源或执行目标。
 - 沿用 Personal configuration 修复文件和 Maintenance 恢复下载。工作区外可以跳过个人启动代码打开配置，版本比较与按文件恢复交给 Git。暂不增加诊断页面、启动模式和备份按钮。
 
 ### 7. 验收、部署与试用
