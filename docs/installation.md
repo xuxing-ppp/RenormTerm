@@ -819,6 +819,18 @@ into your own directory, reopen and use the restore commands.
 | `lazy-lock.json` | Commit the plugin versions written by Lazy. On a new machine use `:EditorRestorePlugins` to review and restore only declared, locked plugins. New entries without a lock need `:Lazy install`. |
 | `tools.lua` | Declare Mason package names and optional versions. `:EditorRestoreTools` lists missing or mismatched packages and unmet prerequisites before installation. `:Mason` can install or remove packages directly. It never saves declarations or enables a language server for you. |
 
+The starter includes automatic pairs, Git signs, completion, formatting and
+linting. Its lock records the versions tested together for the first launch.
+After that, Lazy manages your plugins. RenormTerm upgrades leave your files
+and plugin versions alone. Commit your lock before updating so you can restore
+a working set with your previous lock and `:EditorRestorePlugins`.
+
+If you updated an older starter to [blink.cmp 2.x](https://github.com/Saghen/blink.cmp/blob/main/UPGRADE.md)
+and the completion menu fails, add `dependencies = { "saghen/blink.lib" },` to
+the `saghen/blink.cmp` entry in `plugins.lua` (merge with existing dependencies).
+Reopen, run `:Lazy install` and reopen again. The starter uses Lua for matching
+and needs no Rust build.
+
 #### Moving your editor to another machine
 
 1. Commit `init.lua`, `plugins.lua`, `lazy-lock.json`, `tools.lua` and any personal

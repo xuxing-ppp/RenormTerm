@@ -303,14 +303,16 @@ check(type(edge) == "function" and edge() == "<Up>", "Up mapping escaped the ter
 -- blink.cmp: lazy loading installs its buffer mapping, and its fallback uses
 -- the guarded expression mapping when no completion item is selected.
 reset({ long, "second" }, { 1, 0 })
-feed("i<Esc>")
-vim.wait(2000, function() return package.loaded["blink.cmp.completion"] ~= nil end)
-vim.wait(100)
+-- Blink schedules its mappings while Insert mode is active.
+vim.keymap.set("i", "<F12>", function()
+  check(vim.wait(2000, function()
+    local map = vim.fn.maparg("<Up>", "i", false, true)
+    return map.desc and vim.startswith(map.desc, "blink.cmp: ")
+  end), "blink.cmp did not install its Insert mapping")
+end, { buffer = true })
+feed("i<F12><Esc>")
+vim.keymap.del("i", "<F12>", { buffer = true })
 check(package.loaded["blink.cmp"], "blink.cmp did not lazy-load on InsertEnter")
-feed("i<Esc>")
-local blink_map = vim.fn.maparg("<Up>", "i", false, true)
-check(blink_map.desc and vim.startswith(blink_map.desc, "blink.cmp: "),
-  "blink.cmp did not install its Insert mapping")
 api.nvim_win_set_cursor(0, { 1, 3 })
 feed("i<Up><Esc>")
 check(cursor()[1] == 1 and cursor()[2] == 0,
@@ -318,12 +320,9 @@ check(cursor()[1] == 1 and cursor()[2] == 0,
 api.nvim_win_set_cursor(0, { 2, 2 })
 feed("i<Up><Esc>")
 check(cursor()[1] == 1, "blink.cmp fallback changed ordinary Insert Up")
-local fallback = require("blink.cmp.keymap.fallback")
 api.nvim_win_set_cursor(0, { 1, 3 })
-check(fallback.wrap("i", "<Up>")() == api.nvim_replace_termcodes("<C-Home>", true, true, true),
-  "blink.cmp fallback did not use the document-start mapping")
-api.nvim_win_set_cursor(0, { 1, 3 })
-check(fallback.wrap("i", "<Down>")() == api.nvim_replace_termcodes("<C-o>gj", true, true, true),
+feed("i<Down><Esc>")
+check(cursor()[1] == 1 and row(1, cursor()[2]) == first_row(1) + 1,
   "blink.cmp fallback did not move by display row")
 
 print("Editor arrow checks passed.")

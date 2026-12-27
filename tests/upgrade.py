@@ -392,6 +392,14 @@ class UpgradeTests(UpgradeBase):
         self.assertFalse(old_root.exists())
         self.assert_no_transaction()
 
+    def test_starter_changes_sync_only_before_first_editor_launch(self):
+        lock = "config/nvim/starter/lazy-lock.json"
+        self.install_active(extra={lock: b"{}"})
+        source, meta = self.target_artifact(extra={lock: (ROOT / lock).read_bytes()})
+        self.assertTrue(managed.plan_upgrade(self.app, source, meta, self.options())["lazy_sync"])
+        (self.app.CONFIG / "editor").mkdir()
+        self.assertFalse(managed.plan_upgrade(self.app, source, meta, self.options())["lazy_sync"])
+
     def test_upgrade_refreshes_changed_private_pin_without_reinstalling_healthy_records(self):
         config = renorm_config.Catalog(ROOT).default_config()
         for name in config["dependencies"]["providers"]:

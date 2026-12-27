@@ -83,7 +83,9 @@ function M.sync(reconcile)
   end
   check_plugins()
   M.sync_mason()
-  require("nvim-treesitter").install(parsers):wait(300000)
+  local ts = require("nvim-treesitter")
+  assert(ts.install(parsers):wait(300000), "Failed to install Tree-sitter parsers")
+  assert(ts.update(parsers):wait(300000), "Failed to update Tree-sitter parsers")
 end
 
 function M.check()

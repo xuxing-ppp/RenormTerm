@@ -158,6 +158,43 @@ class Editor(unittest.TestCase):
         (self.data / "mason").symlink_to(RUNTIME / "mason")
         self.nvim('assert(vim.fn.exists(":Mason") == 0 and not vim.g.lazy_did_setup)')
 
+    def test_completion_menu(self):
+        # Run in the event loop so lazy loading, rendering and keymaps all run.
+        (self.base / "words.txt").write_text("renormCompletionTest\n\n")
+        (self.base / "complete.lua").write_text(r"""
+          local api = vim.api
+          local function fail(reason)
+            io.stderr:write(reason, "\n", vim.fn.execute("messages"), "\n")
+            vim.cmd.cquit()
+          end
+          local accepting = false
+          local function check()
+            if vim.v.errmsg ~= "" then return fail(vim.v.errmsg) end
+            local cmp = package.loaded["blink.cmp"]
+            if accepting then
+              if api.nvim_get_current_line() == "renormCompletionTest" and not cmp.is_menu_visible() then
+                vim.cmd("qa!")
+                return
+              end
+            elseif type(cmp) == "table" and cmp.is_menu_visible() then
+              local first = cmp.get_items()[1]
+              if first and first.label == "renormCompletionTest" then
+                accepting = true
+                api.nvim_input("<C-y>")
+              end
+            end
+            vim.defer_fn(check, 25)
+          end
+          api.nvim_create_autocmd("VimEnter", { once = true, callback = function()
+            api.nvim_win_set_cursor(0, { 2, 0 })
+            api.nvim_input("irenormC")
+            vim.defer_fn(check, 25)
+            vim.defer_fn(function() fail(accepting and "Item not accepted" or "Menu did not render") end, 5000)
+          end })
+        """)
+        self.run_cmd("nvim", "--headless", "-i", "NONE", "-n", "-u", CONFIG / "init.lua",
+                     "words.txt", "-c", "luafile complete.lua")
+
     def test_plugins(self):
         def snapshot():
             return {p: p.lstat().st_mtime_ns for d in (RUNTIME / "lazy", CONFIG) for p in d.rglob("*")}

@@ -723,6 +723,7 @@ def _plan_upgrade(app, source, metadata, options):
         any(name in drift for name in (
             "config/nvim/lazy-lock.json",
             "config/nvim/lua/renorm/bootstrap.lua"))
+        or ("config/nvim/starter/lazy-lock.json" in drift and not os.path.lexists(app.CONFIG / "editor"))
         or any(item["name"] == "nvim" for item in installations))
     native_rebuild = False
     if app.host.DARWIN:
@@ -989,7 +990,7 @@ def deploy_locked(app, source, metadata, options, maintenance):
 RUNTIME_INPUTS = (
     "deps/apt.txt", "deps/catalog.json", "deps/compatibility.json", "deps/tools.json",
     "deps/mason.txt", "deps/mason-optional.txt", "config/nvim/lazy-lock.json",
-    "config/nvim/lua/renorm/bootstrap.lua", "bin/renorm_macos.swift",
+    "config/nvim/starter/lazy-lock.json", "config/nvim/lua/renorm/bootstrap.lua", "bin/renorm_macos.swift",
 )
 
 

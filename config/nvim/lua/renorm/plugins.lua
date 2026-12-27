@@ -103,11 +103,15 @@ function M.install()
   if vim.env.RENORM_PLUGIN_LOCK and not vim.uv.fs_lstat(vim.fs.dirname(vim.fn.stdpath("config")) .. "/editor") then
     local dir = vim.env.RENORM_CONFIG .. "/starter/"
     local pins = vim.json.decode(table.concat(vim.fn.readfile(dir .. "lazy-lock.json"), "\n"))
-    for _, spec in ipairs(dofile(dir .. "plugins.lua")) do
-      local name = spec[1]:match("[^/]+$")
+    local function seed(repo)
+      local name = repo:match("[^/]+$")
       local pin = assert(pins[name])
       lock[name] = pin
-      plugins[#plugins + 1] = { spec[1], branch = pin.branch, commit = pin.commit, lazy = true }
+      plugins[#plugins + 1] = { repo, branch = pin.branch, commit = pin.commit, lazy = true }
+    end
+    for _, spec in ipairs(dofile(dir .. "plugins.lua")) do
+      seed(spec[1])
+      for _, dependency in ipairs(spec.dependencies or {}) do seed(dependency) end
     end
   end
   return plugins

@@ -11,7 +11,7 @@ return {
     },
   } },
   { "lewis6991/gitsigns.nvim", event = { "BufReadPre", "BufNewFile" }, opts = {} },
-  { "saghen/blink.cmp", event = "InsertEnter", opts = {
+  { "saghen/blink.cmp", event = "InsertEnter", dependencies = { "saghen/blink.lib" }, opts = {
     keymap = { preset = "default" },
     fuzzy = { implementation = "lua" },
     sources = { default = { "lsp", "path", "snippets", "buffer" } },
