@@ -2,7 +2,7 @@
 
 ## 当前交接
 
-2026-12-28，分支 `refactor/nvim-environment` 已完成第 1 阶段（`112de76`）、第 2 阶段（`cbbf6eb`）、第 3 阶段（`fa6a1bc`）、第 4 阶段（`4f07f0b`）、第 5 阶段（`3dffb5c`）和第 6 阶段（`7aada6b`）。另有独立的 `rb` 修复（`bf1dbba`）。第 7 阶段已在 Mac 与 Ubuntu 验收，试用反馈修订版 `0cb610b` 已在两端部署。
+2026-12-28，分支 `refactor/nvim-environment` 已完成第 1 阶段（`112de76`）、第 2 阶段（`cbbf6eb`）、第 3 阶段（`fa6a1bc`）、第 4 阶段（`4f07f0b`）、第 5 阶段（`3dffb5c`）和第 6 阶段（`7aada6b`）。另有独立的 `rb` 修复（`bf1dbba`）。第 7 阶段已在 Mac 与 Ubuntu 验收，试用反馈修订版 `62242d0` 已在两端部署。
 
 **下一步**按[计划](plan.md)收集试用反馈。问题在重构分支上修复并按影响范围验证。用户确认试用稳定后再进入第 8 阶段。未合并到 `dev`，未发布。
 
@@ -11,9 +11,16 @@
 
 ## 第 7 阶段验收、部署与试用
 
+### 试用反馈 · 自动检查和按需功能
+
+- **当前版本** 2026-12-28，Mac 和 Ubuntu 已从 `0cb610b` 更新至 `62242d0`。两端使用同一份已校验的试用包 `4254dddd301c236d44ed9f2b2397f1f4676583e18e825a0346221b8c2878b2fb`。未新增或移除软件。配置、偏好、个人文件与 Private 记录逐项比对未变。回退包和校验和在两台机器的 `~/.local/share/renormterm-backups/pre-usage-trial-90f1de2ad916/`，不再需要回退时可以删除。
+- **Settings** 原先仅读取已有验证结果。现在独立打开和按 `r` 时后台检查自动语言服务、自动检查工具及运行依赖，复用有效结果。工作区内只读本次执行计划。第 5 页仅控制自动运行的内置项。Python 的 Pyright 和 Ruff 分开控制。预览保留打开方式和刷新偏好。集成、手动格式化和编译按需使用，旧配置中的关闭项保持不变，恢复示例见[使用指南](docs/user-guide.md#settings)。
+- **Manager** Packages → Language Tools 和详情页说明普通 LSP 可通过个人 `editor/tools.lua` 替换。Tinymist 保留给 Typst 预览和跳转。关掉语言服务时，Overview 不再催用户为关联格式化重新打开它。
+- **验证** 两端各通过 279 项回归，涉及 manager、settings、execution-plan、configuration、configuration-v3、project-unit、platform-contract、private-maintenance。Neovim 加载检查通过。部署前后均用真实终端验证自动检查、展开、刷新、预览偏好和 LSP 提示。部署后 14 个语言工具和运行依赖均有明确结果，Mac 全部可用，Ubuntu 仅缺 LaTeX 的 texlab 和 chktex，未增装。未重跑无关的主机全量和卸载验收。
+
 ### 试用反馈 · 开关可用性、刷新与版本显示
 
-- **当前版本** 2026-12-28，两端已通过正常升级入口从 `ae89e95` 更新到 `0cb610b`，制品 ID 为 `90f1de2ad9168a1b3166a916e9759f4ff198a7085dc4a42e60099a4086585214`。升级预览无新增或移除，部署后配置、偏好、个人文件和 Private 记录保持不变。两端均保留校验过的上一版安装包及校验和，位于 `~/.local/share/renormterm-backups/pre-switches-trial-65919b4d63ea/`，不再需要回退时可删除。
+- **上一版** 2026-12-28，两端已通过正常升级入口从 `ae89e95` 更新到 `0cb610b`，制品 ID 为 `90f1de2ad9168a1b3166a916e9759f4ff198a7085dc4a42e60099a4086585214`。升级预览无新增或移除，部署后配置、偏好、个人文件和 Private 记录保持不变。两端均保留校验过的上一版安装包及校验和，位于 `~/.local/share/renormterm-backups/pre-switches-trial-65919b4d63ea/`，不再需要回退时可删除。
 - **Settings** 仅在进入相应页面时后台读取已有结果。未安装、不兼容、未检查及缺前置开关分别显示原因。整组切换、重置及鼠标操作均保留不可用项偏好，个人 Lua 不受影响。Preview 分为三组，`r` 刷新，`R` 打开重置菜单。
 - **Manager** 刷新遇到其他窗口修改时默认保留草稿，确认后才丢弃。Packages 和状态查询使用解析器确定的首个候选，避免后一个兼容版本掩盖前一个版本的问题。Overview 汇总兼容数量及受影响功能。Mac 28/28，Ubuntu 29/32，后者缺少 texlab、tex-fmt、chktex，未增装。未增设 Attention。
 - **验证** 两端各通过 276 项回归（manager、settings、execution-plan、configuration、configuration-v3、project-unit、platform-contract、private-maintenance）。部署前后通过真实终端复查分组、刷新、语言提示和概览。Ubuntu 初次专项按连续文本匹配时遇到终端增量绘制，等状态加载后再展开，三项提示均完整显示。未重跑完整主机、卸载验收。仍在试用，未合并 dev。
