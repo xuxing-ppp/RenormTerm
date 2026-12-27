@@ -37,3 +37,6 @@ jobs:
           python -B tests/private-records.py
           python -B tests/project-unit.py
           python -B tests/platform-contract.py
+          python -B tests/settings.py
+          python -B tests/manager.py
+          python -B tests/execution-plan.py

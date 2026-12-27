@@ -8,7 +8,12 @@ if case == "maintenance" or case == "browse" then
   assert(not vim.fn.execute("messages"):find("Cannot load", 1, true))
   return
 end
-assert(vim.g.project_spec_loaded and vim.fn.exists(":IdeFiles") == 2)
+assert(vim.fn.exists(":IdeFiles") == 2)
+if case == "unsafe" then
+  assert(not vim.g.project_spec_loaded, "unsafe personal config must stop before loading project plugins")
+else
+  assert(vim.g.project_spec_loaded)
+end
 assert(vim.fn.maparg("<Space>e", "n") ~= "")
 if case == "defaults" then
   assert(vim.o.number and vim.o.cursorline and vim.o.splitright and vim.o.splitbelow)

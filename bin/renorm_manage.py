@@ -773,7 +773,7 @@ class Manager:
         self.private(path)
         child = None
         try:
-            argv, env = self.app.zellij("attach", name, client_token=token)
+            argv, env, prefix = self.app.zellij("attach", name, client_token=token)
             with self.locked() as data:
                 record = data["workspaces"].get(name)
                 if not record or record.get("operation") or not self.panes(name):
@@ -798,7 +798,7 @@ class Manager:
                     os.fchdir(old_cwd)
                     os.close(old_cwd)
                 self.client_ready(name, child)
-                result = child.wait(control)
+                result = child.wait(control, prefix)
             with self.locked():
                 return result, self.read_json(path / "request.json")
         finally:

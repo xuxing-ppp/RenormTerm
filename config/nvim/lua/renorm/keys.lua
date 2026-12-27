@@ -98,7 +98,10 @@ local function help()
     lines[#lines + 1] = ("%-16s %s"):format(table.concat(keys, " / "), description(entry))
   end
   vim.list_extend(lines, { "", "Space , or renorm settings opens RenormTerm Settings.", "",
-    "Press the workspace prefix twice to pass it through.", "",
+    "Settings → Workspace (4)    Choose a prefix for the next connection.",
+    "Default " .. registry.prefix .. "    Example: F8 then w d detaches when F8 is selected.",
+    "Esc cancels. Press the workspace prefix twice to pass it through.",
+    "Restart the workspace to change the shortcut hint delay.", "",
     "Detach keeps the workspace running. With multiple clients, use the prefix on your connection.",
     "In an editor split, :q and :close move its tabs. The last editor split stays open.",
     ":wq saves first. :only merges editor splits. :bd closes a file tab. :qa exits the editor.", "", "File tree" })

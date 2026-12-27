@@ -88,8 +88,10 @@ renorm ~/projects/example
 Run `renorm` without a path to open the current directory. Use `rp` to switch
 projects or `rb` to browse directories when shell integration is loaded.
 
-In the workspace, press **Space** in Neovim Normal mode or **Ctrl-r** from a
-workspace pane, followed by a shortcut:
+Press **Space** in Neovim Normal mode or the workspace prefix in any pane,
+then press the shortcut below. Examples use the default **Ctrl-r**. If you
+choose F8 in **Settings → Workspace** and reconnect, use `F8 w d` to detach
+and a single Ctrl-r to redo in Neovim.
 
 | Keys after prefix | Action |
 | --- | --- |
@@ -197,8 +199,10 @@ the current Mason registry version. Repair reuses the recorded version.
 Tinymist stays pinned for Typst preview and navigation.
 
 Open Settings with `renorm settings` or the workspace shortcut `,` to configure
-appearance, editor, preview and workspace preferences. Theme changes take effect when a
-workspace is reopened. Open **Editor → Personal configuration** for a commented
+appearance, editor, preview and workspace preferences. Use `1`–`4` to switch
+sections. Reopen the tree for file tree defaults, reconnect for the workspace
+prefix, and restart the workspace for theme and shortcut hint delay changes.
+Open **Editor → Personal configuration** for a commented
 [personal Neovim configuration](docs/installation.md#editor-configuration-layers).
 It lives in `~/.config/renormterm/editor/` by default and survives upgrades.
 To [set up another machine](docs/installation.md#moving-your-editor-to-another-machine),

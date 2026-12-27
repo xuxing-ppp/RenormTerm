@@ -141,7 +141,7 @@ class Client:
             self.startup_input = True
             write_all(self.master, payload)
 
-    def wait(self, control):
+    def wait(self, control, prefix):
         resize_pending = False
         with self.terminal_mode():
             while self.status is None:
@@ -189,7 +189,7 @@ class Client:
                     if key is not None:
                         if request == b"rzpane":
                             resize_pending = True
-                        write_all(self.master, b"\x12" + key)
+                        write_all(self.master, prefix + key)
             _, self.status = os.waitpid(self.pid, 0)
             return os.waitstatus_to_exitcode(self.status)
 

@@ -202,7 +202,7 @@ local function check_space()
   assert(vim.fn.maparg("<Space>ws", "n") == "")
   if scenario == "fresh" then
     local welcome = table.concat(api.nvim_buf_get_lines(buf, 0, -1, false), "\n")
-    assert(welcome:find("Detach  ·  Space / Ctrl-r  w d", 1, true))
+    assert(welcome:find("Detach  ·  Space / Prefix  w d", 1, true))
   end
   if scenario == "split" then
     assert(vim.fn.bufwinid("second.txt") ~= -1, "second file was not restored")
@@ -224,6 +224,8 @@ local function check_space()
           eventually("Space ? opens help", function() return vim.bo.filetype == "renorm_help" end, function()
             local help = table.concat(api.nvim_buf_get_lines(0, 0, -1, false), "\n")
             assert(help:find("w d%s+Detach · Project") and not help:find("w s%s+Stop Project"))
+            assert(help:find("Settings → Workspace (4)", 1, true))
+            assert(help:find("Default Ctrl+r", 1, true) and help:find("next connection", 1, true))
             if scenario == "fresh" then
               api.nvim_win_close(0, true)
               local system, notify = vim.system, vim.notify
@@ -232,11 +234,11 @@ local function check_space()
               vim.system = function(args, opts, callback)
                 if args[2] ~= "_manage" then return system(args, opts, callback) end
                 assert(vim.deep_equal(vim.list_slice(args, 2), { "_manage", "queue-selected", "test", "", "detach" }))
-                callback({ code = 1, stderr = "Use Ctrl-r w d or optional F8 w d to detach the current client." })
+                callback({ code = 1, stderr = "Use the workspace prefix then w d to detach the current client." })
               end
               api.nvim_input(" wd")
               return eventually("Shared editor recommends a client-specific prefix", function()
-                return notice and notice:find("Ctrl-r w d", 1, true)
+                return notice and notice:find("workspace prefix then w d", 1, true)
               end, function()
                 vim.system, vim.notify = system, notify
                 finish()

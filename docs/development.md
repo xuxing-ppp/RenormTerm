@@ -4,8 +4,8 @@
 
 Run commands from the checkout. Use Python 3.11+ with `tarfile` extraction
 filters. [CI](../.github/workflows/platform.yml) runs the configuration-v3,
-private-records, project unit and platform contract tests on Ubuntu x86-64 and
-Apple Silicon macOS.
+private-records, project unit, platform contract, Settings, Manager and
+execution plan tests on Ubuntu x86-64 and Apple Silicon macOS.
 Python 3.12 is the recommended development interpreter.
 
 ```bash
@@ -16,6 +16,7 @@ python3 -B tests/configuration-v3.py
 python3 -B tests/execution-plan.py
 python3 -B tests/first-install.py
 python3 -B tests/upgrade.py
+python3 -B tests/upgrade-handoff.py
 python3 -B tests/distribution.py
 python3 -B tests/manager.py
 python3 -B tests/private-records.py
@@ -110,11 +111,14 @@ Editing the checkout does not change the managed application. Only a deploy
 does. New distributed files must be tracked and listed in
 [`scripts/release-files.txt`](../scripts/release-files.txt); untracked files are
 not included. Documentation, drafts and presentation assets are repository-only
-and are not packaged in release archives. A managed Application Upgrade is
-performed by the active application's compatibility and transaction lifecycle
-using the target artifact's dependency inputs, rather than by the target
-artifact's code. The switch preserves existing shell hook ownership and startup
-files; run `renorm manage install` from the new active version once to refresh
+and are not packaged in release archives. For applications with the v1 upgrade entry, the active application verifies
+the target and delegates planning, application and recovery to its upgrade
+entry. Older launchers still run their own preparation code. A successful
+preview alone cannot establish that an older launcher supplies every argument
+required by the target. Rehearse a transition from an older development build
+in an isolated copy. See the [upgrade guidance](installation.md) for unsupported
+released versions. The switch preserves existing shell hook ownership and
+startup files. Run `renorm manage install` from the new active version once to refresh
 a legacy Bash hook and add Zsh integration. Each successful switch removes the
 replaced unused managed version when it can be verified; incomplete
 transactions retain the versions needed for automatic rollback and recovery.
@@ -389,21 +393,23 @@ systemd user session and run the regression from the candidate checkout.
     # sockets and runtime files through RENORM_ORIGINAL_XDG_RUNTIME_DIR.
     export RENORM_ORIGINAL_XDG_RUNTIME_DIR="$tmp/run"
     export RENORM_DATA="$XDG_DATA_HOME/renormterm/runtime"
+    # Headless UI probes use the copied Neovim and formatters when installed.
+    export PATH="$RENORM_DATA/tools/nvim/nvim-linux-x86_64/bin:$RENORM_DATA/mason/bin:$PATH"
     python3 -B tests/execution-plan.py
     python3 -B tests/project-unit.py
     python3 -B tests/platform-contract.py
     bash tests/workspace-ui.sh
-    # project-host reuses the installed overrides and ownership records without
+    # project-host reuses the installed providers and ownership records without
     # redirecting the other isolated tests to the user's real XDG directories.
     RENORM_ORIGINAL_XDG_CONFIG_HOME="$original_config" \
+    RENORM_TEST_SOURCE_RUNTIME="$runtime" \
     RENORM_ORIGINAL_XDG_STATE_HOME="$original_state" \
         python3 -B tests/project-host.py
 )
 ```
 
 If a shared preview tool launcher refers to `$HOME`, give the temporary
-home its own copy of that tool. The archive upgrade fixture uses the
-`ee0c33a` baseline from Git history.
+home its own copy of that tool. Keep the original Shared tools on PATH for the host regression.
 
 Do not run from a second worktree. Run the tests from the candidate checkout;
 the harness derives project and session identities from its own temporary

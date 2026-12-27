@@ -30,7 +30,7 @@ fi
 trap 'if [[ -n ${swap_child:-} ]]; then kill -9 "$swap_child" 2>/dev/null || true; wait "$swap_child" 2>/dev/null || true; fi; rm -rf -- "$temp"' EXIT
 mkdir -m 700 "$temp/project" "$temp/state" "$temp/runtime" "$temp/log"
 git init -q "$temp/project"
-export RENORM_DATA="$runtime" RENORM_TEST_FIXTURE=1 RENORM_ENTRY="$repo/tests/workspace-ui.sh"
+export RENORM_ROOT="$repo" RENORM_DATA="$runtime" RENORM_TEST_FIXTURE=1 RENORM_ENTRY="$repo/tests/workspace-ui.sh"
 export RENORM_WORKSPACE=test RENORM_WORKSPACE_STATE="$temp/state"
 export RENORM_STATE="$temp/state/renormterm" RENORM_CACHE="$temp/cache/renormterm"
 export XDG_CONFIG_HOME="$temp/config" XDG_DATA_HOME="$temp/data"
@@ -38,7 +38,27 @@ export XDG_STATE_HOME="$temp/state" XDG_CACHE_HOME="$temp/cache" XDG_RUNTIME_DIR
 export TMPDIR="$temp"
 export RENORM_TEST_LUA="$repo/tests/workspace-ui.lua"
 export NVIM_APPNAME=renormterm/nvim NVIM_LOG_FILE="$temp/log/nvim.log"
-export PATH="$runtime/commands:$runtime/mason/bin:$PATH"
+export NVIM_NOTTYFAST=1
+mkdir -p "$RENORM_STATE"
+# The UI suite simulates preview panes and supplies its own tool doubles.
+# It never launches language servers from the user's execution plan.
+export RENORM_PLAN="$RENORM_STATE/execution-plan.json"
+PYTHONPATH="$repo/bin" python3 -B - "$repo" <<'PYTHON'
+import json
+import os
+from pathlib import Path
+import sys
+import renorm_config
+import renorm_deps
+
+catalog = renorm_config.Catalog(Path(sys.argv[1]))
+previews = {key: True for key in catalog.features if key.endswith("_preview")}
+components = {"typst": {"compiler": True}}
+Path(os.environ["RENORM_PLAN"]).write_text(json.dumps(dict(
+    schema=renorm_deps.DEPENDENCY_SCHEMA_VERSION, features=previews,
+    configured_features=previews, components=components, configured_components=components,
+    tools={}, commands={}, aliases={}, reasons={})))
+PYTHON
 nvim() {
     local output=$temp/log/test-output
     local status=0

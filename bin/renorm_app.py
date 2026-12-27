@@ -391,6 +391,8 @@ def zellij(*args, layout=None, make_runtime=True, client_token=None):
                                    prefix=prefix)
         Manager.write_file(preset, keys.replace("keybinds clear-defaults=true {", "keybinds {", 1))
         args += ("options", "--keybinds-preset", preset)
+        # Control requests must use this exact preset even if Settings changes later.
+        return command + list(args), env, bytes(shortcuts["prefixes"][prefix])
     return command + list(args), env
 
 

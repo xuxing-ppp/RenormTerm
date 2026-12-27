@@ -176,6 +176,21 @@ class ShortcutTests(unittest.TestCase):
             for alias in (entry[4] if len(entry) > 4 else []):
                 self.assertEqual(alias.split()[0], entry[0].split()[0])
 
+    def test_control_requests_follow_attached_prefix(self):
+        for name, sequence in self.data["prefixes"].items():
+            with self.subTest(prefix=name):
+                control = Mock()
+                control.recv.side_effect = [b"left", b"rzpane", b"recent"]
+                client = MagicMock(status=None)
+                ready = [([control], [], [])] * 3 + [([client.master], [], [])]
+                with (patch("renorm_client.select.select", side_effect=ready),
+                      patch("renorm_client.os.read", return_value=b""),
+                      patch("renorm_client.os.waitpid", return_value=(1, 0)),
+                      patch("renorm_client.write_all") as write):
+                    renorm_client.Client.wait(client, control, bytes(sequence))
+                self.assertEqual([call.args[1] for call in write.call_args_list],
+                                 [bytes(sequence) + key for key in (b"\x1b[15~", b"lS", b"wp")])
+
     def test_project_control_keys_match_registry(self):
         from renorm_client import PROJECT_KEYS
         by_id = {entry[1]: entry[0] for entry in self.data["actions"]}

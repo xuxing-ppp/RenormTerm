@@ -15,6 +15,10 @@ terminal replaces it; the welcome page returns when you close the last tab.
 Use **Space** in Neovim Normal mode or the workspace prefix (default
 **Ctrl-r**) in any pane. Pause to see actions, press Esc to cancel, or
 press the active prefix twice to send it once. Examples assume Ctrl-r.
+To free Ctrl-r, open `renorm settings`, press `4` for **Workspace** and set
+**Global prefix** to F8. Detach with the old prefix (`Ctrl-r w d` by default)
+and reconnect. Use `F8 ,` to open Settings and `F8 w d` to detach on that
+connection. Clients already connected keep their own prefixes.
 `RENORM_WORKSPACE_PREFIX=F8` uses only F8 for that connection and leaves
 the saved preference alone. `Space ?` or `:IdeHelp` opens the in-editor
 reference. See the [complete shortcut reference](../README.md#shortcut-reference).
