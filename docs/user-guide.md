@@ -47,14 +47,21 @@ Shift-Tab or Ctrl-a to select multiple items.
 | `d` / `u` | Move to system Trash with confirmation / undo the most recent deletion in this session. |
 
 Right-click for contextual actions such as **Browse Here**, **Move to Trash**
-and **Undo Delete**. Menu keys are displayed as Enter, Backspace and similar
-names; check the path in the Trash confirmation. The project root and its
+and **Undo Delete**. Check the path in the Trash confirmation. The project root and its
 ancestors are protected. Repeated undo restores items in reverse order and
 preserves anything already at the original path.
 
-The standalone browser shares these file operations. A new file is revealed in
-the browser, and relative move or rename paths use the browser's starting
-directory; the workspace tree resolves them from the project root.
+For **Move** (`m`), enter an existing directory to keep the filename, or a
+full destination path to change the name too. For example, move `notes.txt`
+to `drafts/` to keep its name, or to `drafts/today.txt` to rename it.
+With multiple items selected using Tab, right-click a selected item and choose
+**Move** to enter a folder, or right-click the destination folder and choose
+**Move**. Review the confirmation before proceeding.
+
+The standalone browser shares these file operations. It reveals newly created
+files and resolves relative move paths from the directory where you started
+browsing. The workspace tree uses the project root. **Rename** (`r`) takes a
+single name in the same directory.
 
 ## Tabs and splits
 
@@ -385,7 +392,10 @@ explains that `rb` is needed to change directory. `q` returns to the shell in th
 directory being browsed. The standalone browser opens regular text files and
 matches active directory searches by basename while retaining ancestor
 directories for context. Previews are available in the workspace tree; the
-standalone browser shares file operations as described above.
+standalone browser shares file operations as described above. Press `a` for a
+new file or `A` for a new folder, or click either label at the top. Wider
+windows also show shortcuts for search, rename, move and other actions.
+Right-click a folder and choose **Open as Project** to open that folder.
 
 ## Manager
 

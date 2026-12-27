@@ -358,7 +358,7 @@ local function canonical_entry(path)
   return vim.fs.joinpath(canonical_entry(parent_path), vim.fs.basename(path))
 end
 
-local function change_paths(picker, moves, multiple)
+local function change_paths(picker, moves, target_dir)
   local paths, conflicts = {}, {}
   for _, move in ipairs(moves) do
     local from, to = canonical_entry(move.from), canonical_entry(move.to)
@@ -440,19 +440,30 @@ local function change_paths(picker, moves, multiple)
   end
   if #conflicts > 0 then
     require("renorm.dialog").confirm("Replace " .. #conflicts .. " existing path(s):\n" .. table.concat(conflicts, "\n"), apply)
-  elseif multiple then
-    require("renorm.dialog").confirm("Move " .. #moves .. " selected path(s) to " .. picker:dir() .. "?", apply)
+  elseif target_dir then
+    require("renorm.dialog").confirm("Move " .. #moves .. " selected path(s) to " .. target_dir .. "?", apply)
   else
     apply()
   end
 end
 
+local function destination(value)
+  local path = vim.fs.normalize(value)
+  if not vim.startswith(path, "/") then
+    path = vim.fs.joinpath(vim.env.RENORM_BROWSE_RESULT and root or project.root(), path)
+  end
+  return vim.fs.normalize(path)
+end
+
 local function prompt_change(picker, item, moving)
   if not item then return end
   local from = Snacks.picker.util.path(item)
-  if not from or protects_root(from) or not can_change(picker, { from }) then return end
+  if not from or protects_root(from) then
+    return vim.notify("Cannot change the starting directory or its parents.", vim.log.levels.WARN)
+  end
+  if not can_change(picker, { from }) then return end
   require("renorm.dialog").input({
-    prompt = moving and "Move to" or "Rename",
+    prompt = moving and "Move to folder or full path" or "Rename",
     default = moving and from or vim.fs.basename(from),
     completion = moving and "file" or nil,
   }, function(value)
@@ -460,40 +471,69 @@ local function prompt_change(picker, item, moving)
     if not moving and not single_name(value) then
       return vim.notify("Enter a single file or folder name.", vim.log.levels.WARN)
     end
-    local to = moving and vim.fs.normalize(vim.fn.fnamemodify(value, ":p"))
-      or vim.fs.joinpath(vim.fs.dirname(from), value)
-    if to ~= from then change_paths(picker, { { from = from, to = to } }) end
+    local to = moving and destination(value) or vim.fs.joinpath(vim.fs.dirname(from), value)
+    if moving and to ~= from and (vim.fn.isdirectory(to) == 1 or value:sub(-1) == "/") then
+      to = vim.fs.joinpath(to, vim.fs.basename(from))
+    end
+    if to == from then return vim.notify("The path is unchanged.") end
+    change_paths(picker, { { from = from, to = to } })
   end)
 end
 
 local function move(picker, item)
   local selected = picker:selected()
   if #selected == 0 then return prompt_change(picker, item, true) end
-  local moves, destinations = {}, {}
-  local target = item and (item.dir and item.file or vim.fs.dirname(item.file)) or picker:dir()
+  local sources = {}
   for _, entry in ipairs(selected) do
     local from = Snacks.picker.util.path(entry)
-    local to = vim.fs.joinpath(target, vim.fs.basename(from))
     local covered = vim.iter(selected):any(function(other)
       local ancestor = Snacks.picker.util.path(other)
       return other.dir and vim.startswith(from, ancestor .. "/")
     end)
-    if to ~= from and not covered then
+    if not covered then sources[#sources + 1] = { path = from, item = entry } end
+  end
+
+  local function move_into(target)
+    local moves, destinations = {}, {}
+    for _, source in ipairs(sources) do
+      local to = vim.fs.joinpath(target, vim.fs.basename(source.path))
       if destinations[to] then
         return vim.notify("Multiple paths have the same destination: " .. to, vim.log.levels.WARN)
       end
       destinations[to] = true
-      moves[#moves + 1] = { from = from, to = to }
+      if to ~= source.path then moves[#moves + 1] = { from = source.path, to = to } end
     end
+    if #moves == 0 then return vim.notify("Already in " .. target) end
+    change_paths(picker, moves, target)
   end
-  change_paths(picker, moves, true)
+
+  -- A click on the selection identifies the source, not the destination.
+  local target = parent(item)
+  local here = vim.iter(sources):any(function(source)
+    return source.path == target or (item and source.path == item.file)
+      or vim.startswith(target, source.path .. "/")
+  end)
+  if here or vim.iter(sources):all(function(source) return vim.fs.dirname(source.path) == target end) then
+    if #sources == 1 then return prompt_change(picker, sources[1].item, true) end
+    return require("renorm.dialog").input({
+      prompt = "Move " .. #sources .. " items to folder", completion = "dir",
+    }, function(value)
+      if value and value ~= "" and not value:find("%z") then move_into(destination(value)) end
+    end)
+  end
+  move_into(target)
+end
+
+local function movable(item)
+  return item and item.file and not protects_root(item.file)
 end
 
 local node_actions = {
   { key = "y", id = "renorm_copy_relative", label = "Copy Relative Path", run = function(_, item) copy_path(item, true) end },
   { key = "Y", id = "renorm_copy_path", label = "Copy Absolute Path", run = function(_, item) copy_path(item, false) end },
-  { key = "r", id = "renorm_rename", label = "Rename", run = function(picker, item) prompt_change(picker, item, false) end },
-  { key = "m", id = "renorm_move", label = "Move", run = move },
+  { key = "r", id = "renorm_rename", label = "Rename", enabled = movable, run = function(picker, item) prompt_change(picker, item, false) end },
+  { key = "m", id = "renorm_move", label = "Move", run = move,
+    enabled = function(item, picker) return movable(item) or #picker:selected() > 0 end },
   { key = "d", id = "renorm_trash", label = "Move to Trash", run = trash, enabled = trash_target },
   { key = "u", id = "renorm_undo_delete", label = "Undo Delete", run = undo_delete,
     enabled = function() return #deleted > 0 end },
@@ -612,12 +652,12 @@ end
 local function context_actions(picker, item, mouse)
   if picker.closed then return end
   local entries = {}
-  local function add(key, label, run, disabled)
-    entries[#entries + 1] = { key = key, label = label, disabled = disabled, run = function()
+  local function add(key, label, run)
+    entries[#entries + 1] = { key = key, label = label, run = function()
       if not picker.closed then run() end
     end }
   end
-  local path = item.dir and nil or file_path(item)
+  local path = file_path(item)
   local kind = path and filetype.classify(path)
   if item.dir then
     add("<CR>", "Expand / Collapse", function() picker.opts.actions.renorm_open(picker, item) end)
@@ -648,10 +688,15 @@ local function context_actions(picker, item, mouse)
     add(entry.key, entry.label, function() create(picker, parent(item), entry, vim.env.RENORM_BROWSE_RESULT ~= nil) end)
   end
   for _, entry in ipairs(node_actions) do
-    add(entry.key, entry.label, function() entry.run(picker, item) end, entry.enabled and not entry.enabled(item))
+    if not entry.enabled or entry.enabled(item, picker) then
+      add(entry.key, entry.label, function() entry.run(picker, item) end)
+    end
   end
+  local boundary = vim.env.RENORM_BROWSE_RESULT and "/" or project.root()
   for _, entry in ipairs(navigation) do
-    if entry.key ~= "." or item.dir then
+    if (entry.key == "." and item.dir and item.file ~= picker:cwd())
+      or (entry.key == "R" and picker:cwd() ~= root)
+      or (entry.key == "<BS>" and picker:cwd() ~= boundary) then
       add(entry.key, entry.label, function()
         picker.opts.actions[entry.id](picker, item)
         picker:focus("list")
@@ -659,7 +704,7 @@ local function context_actions(picker, item, mouse)
     end
   end
   if vim.env.RENORM_BROWSE_RESULT then
-    add("o", "Open as Project", function() picker:action("renorm_browse_project") end)
+    add("o", "Open as Project", function() browse_exit("open", parent(item)) end)
   end
   require("renorm.menu").open(entries, mouse)
 end
@@ -677,6 +722,35 @@ function M.shortcut_lines()
     for _, entry in ipairs(entries) do lines[#lines + 1] = entry.key .. " in tree    " .. entry.label end
   end
   return lines
+end
+
+local function button(index, text)
+  return "%" .. index .. "@v:lua.require'renorm.files'.toolbar@" .. text .. "%T"
+end
+
+function M.browse_header()
+  local width = vim.o.columns
+  local hint, gap = "q cd   o open project   Esc cancel", "   "
+  local labels = { "New File", "New Folder" }
+  if width < 64 then
+    hint, gap, labels = "q cd  o open  Esc cancel", "  ", { "file", "folder" }
+  end
+  if width < 44 then
+    hint, gap, labels = "q cd o open Esc", " ", { "file", "dir" }
+  end
+  if width < 30 then hint, labels = "q o Esc", {} end
+  local remaining = width - #hint
+  for i, entry in ipairs(creation) do
+    local text = entry.key .. (labels[i] and " " .. labels[i] or "")
+    hint = hint .. gap .. button(i, text)
+    remaining = remaining - #gap - #text
+  end
+  for _, action in ipairs({ "/ search", "r rename", "m move", "d trash", "u undo", "Tab select", ". enter", "R reset" }) do
+    remaining = remaining - #gap - #action
+    if remaining < 0 then break end
+    hint = hint .. gap .. action
+  end
+  return hint
 end
 
 function M.setup(directory)
@@ -764,7 +838,7 @@ local function options(cwd, shell)
     for i, entry in ipairs(creation) do
       keys[entry.key] = { entry.action, desc = entry.label }
       actions[entry.action] = function(picker, item) create(picker, parent(item), entry, shell) end
-      toolbar[i] = "%" .. i .. "@v:lua.require'renorm.files'.toolbar@" .. entry.label .. "%T"
+      if not shell then toolbar[i] = button(i, entry.label) end
     end
   end
   for _, entry in ipairs(node_actions) do
@@ -790,8 +864,7 @@ local function options(cwd, shell)
   end
   local header = table.concat(toolbar, "   ")
   if shell then
-    local hint = folder and "o open   Esc cancel" or "q cd   o open project   Esc cancel"
-    header = header == "" and hint or hint .. "   " .. header
+    header = folder and "o open   Esc cancel" or "%{%v:lua.require'renorm.files'.browse_header()%}"
   end
   local tree_options = shell and { follow_file = false, hidden = false, ignored = true }
     or require("renorm.settings").explorer()

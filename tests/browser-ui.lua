@@ -212,3 +212,64 @@ function BUI_install_linux_trash()
   end
   return true
 end
+
+function BUI_header()
+  local win = explorer().list.win.win
+  return api.nvim_eval_statusline(vim.wo[win].winbar, { winid = win, use_winbar = true }).str
+end
+
+local function click(button, row, col)
+  for _, action in ipairs({ "press", "release" }) do
+    api.nvim_input_mouse(button, action, "", 0, row - 1, col - 1)
+  end
+end
+
+function BUI_toolbar_click(text)
+  local header = BUI_header()
+  local col = assert(header:find(text, 1, true), "Missing button " .. text)
+  for row = 1, 5 do
+    if vim.fn.screenstring(row, col) == text:sub(1, 1) then
+      click("left", row, col)
+      return true
+    end
+  end
+  error("Toolbar not visible: " .. header)
+end
+
+function BUI_right_click(path)
+  local picker = explorer()
+  for item, index in picker:iter() do
+    if item.file == path then
+      picker.list:view(index)
+      vim.cmd.redraw()
+      local win = picker.list.win.win
+      local pos = vim.fn.screenpos(win, api.nvim_win_get_cursor(win)[1], 1)
+      click("right", pos.row, pos.col + 1)
+      return true
+    end
+  end
+  error("Missing item: " .. path)
+end
+
+function BUI_choose(label)
+  assert(vim.bo.filetype == "renorm_context_menu")
+  for row, line in ipairs(api.nvim_buf_get_lines(0, 0, -1, false)) do
+    if line:match("^ (.-)%s+%S+$") == label then
+      local pos = vim.fn.screenpos(0, row, 1)
+      click("left", pos.row, pos.col + 1)
+      return true
+    end
+  end
+  error("Missing action: " .. label .. " in " .. lines(api.nvim_get_current_win()))
+end
+
+function BUI_answer(value)
+  assert(vim.bo.filetype == "snacks_input")
+  api.nvim_set_current_line(value)
+  api.nvim_input("<CR>")
+  return true
+end
+
+function BUI_selection_count()
+  return #explorer():selected()
+end
