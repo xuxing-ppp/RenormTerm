@@ -661,6 +661,8 @@ class ManagerUI:
             {"kind": "action", "id": "action:restore-personal", "label": "Restore personal extensions",
              "payload": {"kind": "action", "action": "restore-personal"}},
             {"kind": "text", "role": "hint",
+             "text": "Personal downloads only. For managed tools use Packages."},
+            {"kind": "text", "role": "hint",
              "text": "Review in Neovim. Wait for completion, then use :qa to return."},
             {"kind": "heading", "text": "Clean Up"},
         ])
@@ -999,8 +1001,8 @@ class ManagerUI:
         language = not packages and self.tabs["features"] == "language"
         if entry is None:
             label = "Package" if packages else "Language" if language else "Feature"
-            setting = "Provider" if packages else "Setting"
-            status = "Status"
+            setting = "Provider" if packages else "Default" if language else "Setting"
+            status = "Readiness" if language else "Status"
             detail = "Version" if packages else "Components / tools" if language else "Dependencies"
             role = status_role = detail_role = "title"
         else:
@@ -1766,6 +1768,9 @@ class ManagerUI:
             ("body", "a         review and apply staged configuration changes"),
             ("body", "r         reload configuration and dependency state"),
             ("body", "?         show this help; q quits"),
+            ("section", "Language support"),
+            ("body", "Packages lists installations. Features controls built-in defaults and shows tool readiness."),
+            ("body", "Personal tools.lua can change which servers run. Use :checkhealth vim.lsp in the file to check."),
             ("section", "Standalone Manager"),
             ("body", "Manager runs only from `renorm manage`. It does not require a workspace, "
                      "Neovim, Zellij, tmux, Git, Node or any optional dependency."),

@@ -201,6 +201,8 @@ appearance, editor, preview and workspace preferences. Theme changes take effect
 workspace is reopened. Open **Editor → Personal configuration** for a commented
 [personal Neovim configuration](docs/installation.md#editor-configuration-layers).
 It lives in `~/.config/renormterm/editor/` by default and survives upgrades.
+To [set up another machine](docs/installation.md#moving-your-editor-to-another-machine),
+bring your editor repository and use **Manager → Maintenance → Restore personal extensions**.
 
 See [Installation and dependency management](docs/installation.md) for
 provisioning, provider choices, validation, updates and removal.

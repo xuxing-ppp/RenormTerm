@@ -512,8 +512,8 @@ class ManagerTests(unittest.TestCase):
                     patch.object(ui, "_put") as put:
                 ui._draw()
                 cells = {call.args[2]: call.args for call in put.call_args_list}
-                self.assertEqual(cells["Status"][1], cells["Available"][1])
-                self.assertEqual(cells["Status"][1], cells["Unavailable"][1])
+                self.assertEqual(cells["Readiness"][1], cells["Available"][1])
+                self.assertEqual(cells["Readiness"][1], cells["Unavailable"][1])
                 self.assertEqual(cells["Available"][3], "selected_success")
                 self.assertEqual(cells["Unavailable"][3], "warning")
                 self.assertEqual(cells[ui._glyph("▶", ">")][0], cells["Available"][0])

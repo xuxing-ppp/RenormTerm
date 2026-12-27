@@ -39,6 +39,90 @@ class Editor(unittest.TestCase):
                      '''lua local ok,e=xpcall(dofile,debug.traceback,"test.lua"); if not ok then
                      io.stderr:write(e,"\\n"); vim.cmd.cquit() end''', "-c", "qa!")
 
+    def test_starter_retry(self):
+        # Interrupt both the config copy and the offline seed, then relaunch.
+        for failure in ("copy", "seed"):
+            self.run_cmd("nvim", "--clean", "--headless", "-i", "NONE", "-c", '''
+              lua vim.env.RENORM_CONFIG = vim.env.RENORM_ROOT.."/config/nvim"
+              local personal = dofile(vim.env.RENORM_CONFIG.."/lua/renorm/personal.lua")
+              if "%s" == "copy" then
+                local copy = vim.uv.fs_copyfile
+                vim.uv.fs_copyfile = function(src, ...)
+                  if src:match("plugins.lua$") then error("interrupted") end
+                  return copy(src, ...)
+                end
+              else
+                vim.system = function() error("interrupted") end
+              end
+              local ok, err = pcall(personal.prepare)
+              if ok or not tostring(err):find("interrupted") then vim.cmd.cquit() end
+            ''' % failure, "-c", "qa!")
+            for path in (self.editor, self.data):
+                self.assertFalse(path.exists())
+                self.assertFalse(list(path.parent.glob(".editor-*")))
+        self.nvim()
+        self.assertEqual({p.name for p in self.editor.iterdir()},
+                         {"init.lua", "plugins.lua", "tools.lua", "lazy-lock.json"})
+        (self.editor / "plugins.lua").unlink()
+        self.nvim()
+        self.assertFalse((self.editor / "plugins.lua").exists())
+
+    def test_starter_cannot_replace_empty_checkout(self):
+        self.run_cmd("nvim", "--clean", "--headless", "-i", "NONE", "-c", '''
+            lua vim.env.RENORM_CONFIG = vim.env.RENORM_ROOT.."/config/nvim"
+            local copy = vim.uv.fs_copyfile
+            vim.uv.fs_copyfile = function(src, ...)
+              if src:match("plugins.lua$") then
+                vim.fn.mkdir(vim.fs.dirname(vim.fn.stdpath("config")).."/editor", "p", 448)
+              end
+              return copy(src, ...)
+            end
+            dofile(vim.env.RENORM_CONFIG.."/lua/renorm/personal.lua").prepare()
+        ''', "-c", "qa!")
+        self.nvim()
+        self.assertEqual(list(self.editor.iterdir()), [])
+
+    def test_repair_preserves_unsaved_edits(self):
+        self.nvim()
+        entry = self.editor / "init.lua"
+        entry.write_text("bad lua !")
+        self.nvim('''
+          local personal = require("renorm.personal")
+          assert(vim.fn.execute("messages"):find("Personal configuration", 1, true))
+          vim.cmd.edit("draft.txt")
+          local buf = vim.api.nvim_get_current_buf()
+          vim.api.nvim_set_current_line("unsaved")
+          assert(personal.open("file") == 1)
+          assert(vim.fn.expand("%:t") == "init.lua")
+          vim.api.nvim_set_current_line("vim.g.repaired = true")
+          vim.api.nvim_set_current_buf(buf)
+          assert(vim.api.nvim_get_current_line() == "unsaved" and vim.bo.modified)
+          assert(personal.open("file") == 1)
+          assert(vim.bo.modified and vim.api.nvim_get_current_line() == "vim.g.repaired = true")
+          vim.cmd.write()
+        ''')
+        self.nvim("assert(vim.g.repaired)")
+
+    def test_disabled_declarations(self):
+        self.nvim()
+        (self.editor / "lua").mkdir()
+        (self.editor / "lua/disabled.lua").write_text('error("disabled import evaluated")')
+        (self.editor / "plugins.lua").write_text('''return {
+          {"folke/snacks.nvim", enabled=false},
+          {"fake/parent", cond=false, dependencies={"folke/which-key.nvim"}},
+          {"fake/group", enabled=false, specs={{import="disabled"}}},
+          {import="disabled", enabled=false},
+          {url="https://github.com/folke/snacks.nvim.git", name="alias", cond=false},
+          {"nvim-mini/mini.pairs"}, {"nvim-mini/mini.pairs", enabled=false},
+          {"fake/active", virtual=true, dependencies={{"folke/which-key.nvim", enabled=false}}},
+        }''')
+        self.nvim('''
+          local plugins = require("lazy.core.config").plugins
+          assert(vim.g.lazy_did_setup and plugins.active)
+          assert(not plugins["snacks.nvim"] and not plugins["which-key.nvim"] and not plugins["mini.pairs"])
+          assert(not vim.fn.execute("messages"):find("Missing personal plugins",1,true))
+        ''')
+
     def test_conflicts(self):
         self.nvim()
         (self.editor / "lua").mkdir()
@@ -123,6 +207,172 @@ class Editor(unittest.TestCase):
         self.nvim('require("lazy").clean({wait=true,show=false}); vim.cmd("doautocmd InsertEnter"); assert(MiniPairs)')
         self.assertFalse((self.data / "lazy/demo").exists())
         self.assertEqual(before, snapshot())
+
+    def manager(self, choice, accept=True):
+        commands = '''
+          vim.fn.confirm = function(message)
+            vim.fn.writefile(vim.split(message,"\\n"), "review.txt")
+            return %d
+          end
+          if vim.g.renorm_personal_restore == "EditorRestoreTools" then
+            local reg = require("mason-registry")
+            reg.sources = require("mason-registry.sources"):new(vim.fn.stdpath("cache") .. "/fixture")
+            reg.sources:append("lua:transfer")
+            package.preload.transfer = function() return {"server", "utility"} end
+            for _, name in ipairs({"server", "utility"}) do
+              package.preload[name] = function()
+                local cmd = 'curl -fsS --max-time 3 "$TEST_SERVER/' .. name .. '" -o ' .. name .. ' && chmod +x ' .. name
+                return {name=name, description=name, homepage="local", languages={}, licenses={}, categories={},
+                  source={id="pkg:generic/"..name.."@1.0",build={run=cmd}}, bin={[name]=name}}
+              end
+            end
+          end
+        ''' % (1 if accept else 2)
+        if choice == "file":
+            commands = '''
+              if vim.g.executed or vim.fn.expand("%:t") ~= "init.lua" then vim.cmd.cquit() end
+              vim.api.nvim_buf_set_lines(0,0,-1,false,{"vim.g.repaired = true"})
+              vim.cmd.write()
+            '''
+        (self.base / "transfer.lua").write_text(commands)
+        return self.run_cmd(sys.executable, "-IB", ROOT / "tests/editor-manager.py", choice)
+
+    def test_manager_repairs_without_loading_personal_code(self):
+        self.editor.mkdir(mode=0o700, parents=True)
+        (self.editor / "init.lua").write_text('vim.g.executed = true; error("broken")')
+        self.manager("file")
+        self.nvim("assert(vim.g.repaired)")
+        self.assertFalse((self.editor / "plugins.lua").exists())
+
+    def test_manager_reports_broken_declarations_separately(self):
+        self.editor.mkdir(mode=0o700, parents=True)
+        (self.editor / "init.lua").write_text('error("broken")')
+        (self.editor / "plugins.lua").write_text('return { "folke/snacks.nvim" }')
+        self.assertIn("Restore failed", self.manager("EditorRestorePlugins"))
+        self.assertIn("Nothing to restore", self.manager("EditorRestoreTools"))
+        (self.editor / "tools.lua").write_text('not valid lua')
+        self.assertIn("Restore failed", self.manager("EditorRestoreTools"))
+        (self.editor / "plugins.lua").write_text('return {}')
+        self.assertIn("Nothing to restore", self.manager("EditorRestorePlugins"))
+
+    def test_personal_transfer(self):
+        # Only the four tracked configuration files cross to the second HOME.
+        repo = self.base / "original"
+        remote = self.base / "remote"
+        for directory in (repo, remote):
+            self.run_cmd("git", "init", "-qb", "main", directory)
+
+        def commit(directory):
+            self.run_cmd("git", "-C", directory, "add", ".")
+            self.run_cmd("git", "-C", directory, "-c", "user.name=test", "-c", "user.email=test@localhost",
+                         "-c", "commit.gpgsign=false", "commit", "-qm", "fixture")
+            return self.run_cmd("git", "-C", directory, "rev-parse", "HEAD")
+
+        (remote / "plugin").mkdir()
+        (remote / "plugin/demo.lua").write_text("vim.g.transferred = true")
+        revision = commit(remote)
+        pins = {name: {"branch": "main", "commit": revision} for name in ("demo", "second")}
+        files = {
+            "init.lua": 'vim.opt.number = true\nvim.keymap.set("n", "gX", "gg")\n',
+            "plugins.lua": '''return {
+              {"test/demo",branch="main"}, {"test/second",branch="main"}, {"test/unlocked"}
+            }''',
+            "lazy-lock.json": json.dumps(pins),
+            "tools.lua": '''return {
+              server={lsp="transfer_server", config={filetypes={"c"},root_markers={".project"}}},
+              utility={}, missing={requires={"absent_fixture_command"}}, pyright={managed=true}
+            }''',
+        }
+        for name, value in files.items():
+            (repo / name).write_text(value)
+        commit(repo)
+        (repo / ".secret").write_text("excluded")
+        (repo / ".history").touch()
+        (repo / "cache").mkdir()
+        self.run_cmd("git", "clone", "-q", "--no-local", repo, self.editor)
+        self.editor.chmod(0o770)
+        self.assertIn("permissions", self.manager("EditorRestorePlugins"))
+        self.editor.chmod(0o700)
+        settings = self.editor.parent / "settings.json"
+        saved = '{"version":1,"tree_hidden":true}'
+        settings.write_text(saved)
+        (self.base / ".lazy.lua").write_text('error("project executed")')
+        self.env.update(GIT_CONFIG_COUNT="2", GIT_CONFIG_KEY_0="url." + remote.as_uri() + ".insteadOf",
+                        GIT_CONFIG_VALUE_0="https://github.com/test/demo.git",
+                        GIT_CONFIG_KEY_1="url." + (self.base/"offline").as_uri() + ".insteadOf",
+                        GIT_CONFIG_VALUE_1="https://github.com/test/second.git")
+        plugins = "EditorRestorePlugins"
+        self.assertIn("cancelled", self.manager(plugins, False))
+        self.assertFalse((self.data / "lazy/demo").exists())
+        self.assertIn("Restored 1 · Skipped 1 · Failed 1", self.manager(plugins))
+        self.assertEqual((self.editor / "lazy-lock.json").read_text(), files["lazy-lock.json"])
+        (self.base/"offline").symlink_to(remote)
+        self.assertIn("Restored 1 · Skipped 2 · Failed 0", self.manager(plugins))
+        self.assertFalse((self.data / "lazy/unlocked").exists())
+        self.assertIn("Nothing to restore", self.manager(plugins))
+        self.restore_language_tools()
+        self.assertEqual(settings.read_text(), saved)
+        self.assertEqual({f.name: f.read_text() for f in self.editor.iterdir() if f.name != ".git"}, files)
+        self.assertFalse(self.run_cmd("git", "-C", self.editor, "status", "--porcelain"))
+        (self.base / ".lazy.lua").unlink()
+        (self.base / ".project").touch()
+        (self.base / "file.c").write_text("int main(void) { return unknown_identifier; }\n")
+        self.nvim('''
+          assert(vim.g.transferred and vim.wo.number and vim.fn.maparg("gX","n")=="gg")
+          vim.cmd.edit("file.c")
+          assert(vim.wait(6000,function()
+            return vim.lsp.get_clients({bufnr=0, name="transfer_server"})[1] ~= nil
+          end),vim.fn.execute("messages"))
+          if vim.env.TEST_CLANGD then
+            assert(vim.wait(8000,function()
+              for _,d in ipairs(vim.diagnostic.get(0)) do
+                if d.message:find("unknown_identifier",1,true) then return true end
+              end
+            end), vim.inspect(vim.diagnostic.get(0)))
+          end
+        ''')
+
+    def restore_language_tools(self):
+        from functools import partial
+        from http.server import HTTPServer, SimpleHTTPRequestHandler
+        from threading import Thread
+
+        site = self.base / "packages"
+        site.mkdir()
+        clangd = shutil.which("clangd")
+        if clangd:
+            self.env["TEST_CLANGD"] = clangd
+            (site / "server").write_text('#!/bin/sh\nexec "$TEST_CLANGD" "$@"\n')
+        else:
+            shutil.copyfile(ROOT / "tests/editor-lsp.py", site / "server")
+        class Handler(SimpleHTTPRequestHandler):
+            def log_message(self, *args):
+                pass  # The test intentionally returns a 404 before retry.
+
+        handler = partial(Handler, directory=str(site))
+        self.env["NO_PROXY"] = self.env["no_proxy"] = "127.0.0.1"
+        with HTTPServer(("127.0.0.1", 0), handler) as server:
+            self.env["TEST_SERVER"] = "http://127.0.0.1:%d" % server.server_port
+            worker = Thread(target=server.serve_forever, daemon=True)
+            try:
+                worker.start()
+                tools = "EditorRestoreTools"
+                self.assertIn("cancelled", self.manager(tools, False))
+                review = (self.base / "review.txt").read_text()
+                self.assertIn("missing absent_fixture_command", review)
+                self.assertIn("managed by Manager", review)
+                self.assertFalse((self.data / "mason/packages/server").exists())
+                self.assertIn("Restored 1 · Skipped 2 · Failed 1", self.manager(tools))
+                receipt = self.data / "mason/packages/server/mason-receipt.json"
+                stamp = receipt.stat().st_mtime_ns
+                (site / "utility").write_text("#!/bin/sh\nexit 0\n")
+                self.assertIn("Restored 1 · Skipped 3 · Failed 0", self.manager(tools))
+                self.assertEqual(receipt.stat().st_mtime_ns, stamp)
+                self.assertIn("Nothing to restore", self.manager(tools))
+            finally:
+                if worker.is_alive():
+                    server.shutdown()
+                    worker.join(3)
 
     def test_workspace(self):
         self.nvim()

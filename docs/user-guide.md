@@ -416,10 +416,16 @@ configured Provider is unavailable and the other Provider is independently
 verified compatible; it never switches Providers automatically. When both
 Providers are unavailable there is no reminder claiming a usable alternative.
 
-**Features** groups Language Support, Preview & Docs and Integrations. Space or
-Enter toggles a feature, a whole language or an individual language component.
-A feature can be On yet Unavailable because a dependency is missing; an Off
-feature remains Off without probing it as an active requirement.
+**Features** groups Language Support, Preview & Docs and Integrations. Enter
+expands a language. Space toggles a feature, language or component. **Default**
+shows your built-in language preference. **Readiness** reports whether its
+required tools are usable. Your personal Lua can change which server runs.
+Open a source file and use `:checkhealth vim.lsp` to see the actual clients.
+
+To [move your editor to another machine](installation.md#moving-your-editor-to-another-machine),
+open **Maintenance → Restore personal extensions**. Review plugins and personal
+language tools separately. You can cancel before downloading, or retry after
+a partial failure. Use `:messages` for details and `:qa` to return to Manager.
 
 **Packages** lists observed packages and Python Runtime with configured
 Provider, evidence status and version. Space stages a supported Provider change

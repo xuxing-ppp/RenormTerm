@@ -802,9 +802,11 @@ the same plugins or intercept workspace actions. Move over one plugin at a time.
 
 Save these files together in your personal Git repository. Downloads stay in
 `$XDG_DATA_HOME/renormterm/editor/{lazy,mason}` (normally under `~/.local/share`).
-The first launch copies the installer’s starter plugins locally. Opening a
-workspace does not download missing packages. Existing personal directories
-are never filled in. If you only have `init.lua` from an earlier development
+First launch prepares the complete starter before publishing your personal
+directory. If copying fails, reopen the workspace to retry. An interrupted
+process can leave a hidden temporary directory next to the destination.
+Existing personal directories, even empty ones, are never filled in.
+Opening a workspace does not download missing packages. If you only have `init.lua` from an earlier development
 build, copy the files you want from [the starter](../config/nvim/starter/)
 into your own directory, reopen and use the restore commands.
 
@@ -815,11 +817,25 @@ into your own directory, reopen and use the restore commands.
 | `lazy-lock.json` | Commit the plugin versions written by Lazy. On a new machine use `:EditorRestorePlugins` to review and restore only declared, locked plugins. New entries without a lock need `:Lazy install`. |
 | `tools.lua` | Declare Mason package names and optional versions. `:EditorRestoreTools` lists missing or mismatched packages and unmet prerequisites before installation. `:Mason` can install or remove packages directly. It never saves declarations or enables a language server for you. |
 
-In **Manager → Maintenance → Restore personal extensions**, choose plugins
-or language tools. This opens a fresh Neovim with your trusted personal Lua
-and skips project `.lazy.lua`. Review the list before confirming. Wait for
-completion and use `:qa` to return. Restore leaves unrelated packages alone.
-Reopen the workspace after changes or installation.
+#### Moving your editor to another machine
+
+1. Commit `init.lua`, `plugins.lua`, `lazy-lock.json`, `tools.lua` and any personal
+   Lua modules you use. Check the changes for credentials and machine-specific
+   paths. Leave downloads, caches, history and local Settings on their own machine.
+2. Install RenormTerm and put the repository in `~/.config/renormterm/editor`
+   (or the equivalent XDG location). Back up any existing configuration before
+   replacing it. For a repository you own and trust, use `chmod 700` on the actual
+   repository directory if Git made it group-writable. Check linked files separately.
+3. In **Manager → Maintenance → Restore personal extensions**, choose plugins.
+   Repeat for personal language tools. The review loads trusted declarations
+   for the chosen category and skips your entry script and project `.lazy.lua`.
+   Plugin code can run. Confirm the list, wait for results and use `:qa` to
+   return to Manager. See `:messages` for item names and reasons before quitting.
+4. Fix missing prerequisites or download failures and review again. Already
+   restored versions are skipped. Use `:Lazy install` for new plugins without
+   locked commits. Manager-supplied tools are handled in **Packages**.
+5. Reopen your workspace. In a source file run `:checkhealth vim.lsp` to
+   check language services. Restoring your repository leaves local Settings intact.
 
 Use **Features → Language Support** for built-in language choices and
 **Packages** to select Private or Shared and review installations.
@@ -855,12 +871,18 @@ Remove the conflicting entry or dependency and restart. Package-embedded
 specs are disabled. Only run trusted plugins and Lua, which can execute
 arbitrary code.
 
+An explicitly disabled declaration (`enabled = false` or `cond = false`)
+does not load its imports or dependencies. Enabled references to core plugins
+can block the whole personal plugin group. Follow the reported file and
+dependency chain, then remove or disable that declaration. Dynamic conditions
+and overrides merged from several sources are checked conservatively.
+
 If the file contains a syntax or runtime error, startup reports its path.
 Earlier Lua changes can still be active. From a terminal outside the workspace
 run `renorm settings` and open the file in a clean editor, then restart the
 workspace. If Neovim is unavailable, choose **Show path and editing tips**
-and use another editor. Maintenance and the standalone folder chooser skip
-personal Lua. Resetting Settings leaves this directory untouched.
+and use another editor. Installation, application upgrades and the standalone
+folder chooser skip personal Lua. Resetting Settings leaves this directory untouched.
 
 ### Public external tool configuration
 

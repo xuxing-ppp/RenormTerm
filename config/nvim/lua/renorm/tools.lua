@@ -50,7 +50,7 @@ function M.command(name)
   if not spec then return end
   if spec.managed then return features.executable(name) end
   local reason = prerequisite(spec)
-  if reason then return nil, reason end
+  if reason then return nil, reason, true end
   local bin = root .. "/bin/" .. (spec.bin or name)
   local package = root .. "/packages/" .. name
   local path = uv.fs_realpath(bin)
@@ -91,37 +91,39 @@ end
 
 -- No registry lookup until the user has seen and accepted the list.
 local function restore()
-  local pending, review = {}, {}
+  local pending, review, skipped = {}, {}, {}
   for _, name in ipairs(vim.fn.sort(vim.tbl_keys(declared))) do
     local spec = declared[name]
-    if not spec.managed then
-      local command, reason = M.command(name)
-      if not command then
-        local blocked = prerequisite(spec)
-        review[#review + 1] = (blocked and "Skip " or "Install ") .. name .. "@" .. (spec.version or "latest") .. " (" .. reason .. ")"
-        if not blocked then pending[#pending + 1] = name end
+    if spec.managed then
+      skipped[#skipped + 1] = "Skip " .. name .. " (managed by Manager → Packages)"
+    else
+      local command, reason, blocked = M.command(name)
+      if command or blocked then
+        skipped[#skipped + 1] = "Skip " .. name .. " (" .. (reason or "already installed") .. ")"
+      else
+        pending[#pending + 1] = name
+        review[#review + 1] = name .. "@" .. (spec.version or "latest") .. " (" .. reason .. ")"
       end
     end
   end
-  if #pending == 0 then
-    return vim.notify(#review == 0 and "No personal tools need installation." or table.concat(review, "\n"))
-  end
-  if vim.fn.confirm(table.concat(review, "\n"), "&Install\n&Cancel", 2) ~= 1 then return end
+  local done = require("renorm.restore").review("Install personal language tools", review, skipped)
+  if not done then return end
   local registry = require("mason-registry")
   registry.refresh(function(ready)
-    if not ready then return vim.notify("Cannot refresh Mason registry. Check connectivity and retry.", vim.log.levels.WARN) end
     for _, name in ipairs(pending) do
       local ok, err = pcall(function()
-        registry.get_package(name):install({ version = declared[name].version }, vim.schedule_wrap(function(success, failure)
+        assert(ready, "Cannot refresh Mason registry. Check connectivity and retry.")
+        local opts = { version = declared[name].version }
+        registry.get_package(name):install(opts, vim.schedule_wrap(function(success, failure)
           local cmd, reason = M.command(name)
           if success and cmd then
-            vim.notify(name .. " installed. Reopen the workspace to activate.")
+            done(name)
           else
-            vim.notify(name .. ": " .. tostring(failure or reason), vim.log.levels.WARN)
+            done(name, failure or reason or "Check :MasonLog and retry.")
           end
         end))
       end)
-      if not ok then vim.notify(name .. ": " .. tostring(err), vim.log.levels.WARN) end
+      if not ok then done(name, err) end
     end
   end)
 end

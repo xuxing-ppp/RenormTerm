@@ -104,10 +104,12 @@ def restore_personal(app, prompt):
     if not choice:
         return ""
     try:
-        code = _open_editor(app, prompt, restore=choice)
-        if code:
-            raise RuntimeError(f"Neovim exited with status {code}")
-        return "Reopen the workspace to load restored items."
+        result = _open_editor(app, prompt, restore=choice)
+        if isinstance(result, str):
+            return result
+        if result:
+            raise RuntimeError(f"Neovim exited with status {result}")
+        return "Review closed."
     except (OSError, RuntimeError, ValueError, sp.SubprocessError) as error:
         prompt.confirm(f"{app.CONFIG / 'editor'} — {error}", [("back", "Back")], "back", ())
         return ""

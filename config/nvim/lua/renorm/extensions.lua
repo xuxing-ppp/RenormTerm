@@ -49,9 +49,10 @@ function M.plugins(specs, lock, lockfile, root)
       for _, child in ipairs(spec) do collect(child, origin, target) end
       return
     end
+    local disabled = spec.enabled == false or spec.cond == false
     if spec.import then
       local source = spec.import
-      if not imports[source] and spec.enabled ~= false and spec.cond ~= false then
+      if not disabled and not imports[source] then
         imports[source] = true
         if type(source) == "function" then
           collect(source(), spec.name or origin, result)
@@ -71,9 +72,19 @@ function M.plugins(specs, lock, lockfile, root)
       name = spec[1]:match("^[^/]+/(.*)") or spec[1]
     end
     assert(name:match("^[%w_.%-]+$") and name ~= "." and name ~= "..", "Invalid plugin name: " .. name)
+    if disabled then
+      -- Keep a disabling override for Lazy to merge, without passing paths,
+      -- dependencies, hooks or imports from a disabled declaration.
+      target[#target + 1] = { name, enabled = spec.enabled, cond = spec.cond }
+      missing[name] = nil
+      return
+    end
     for _, id in pairs({ name, spec[1], spec.url, spec.dir }) do
       local base = id:gsub("/$", ""):gsub("%.git$", ""):match("[^/]+$")
-      if lock[base] then error(origin .. " conflicts with core plugin " .. base) end
+      if lock[base] then
+        error(origin .. " → " .. name .. " conflicts with core plugin " .. base
+          .. ". Remove or disable this declaration. Personal plugins were skipped.")
+      end
     end
     if spec.dir then
       spec.dir = vim.fs.normalize(vim.fn.fnamemodify(spec.dir, ":p"))
@@ -86,7 +97,7 @@ function M.plugins(specs, lock, lockfile, root)
         spec[key] = children
       end
     end
-    if not spec.dir and not spec.virtual and spec.enabled ~= false then
+    if not spec.dir and not spec.virtual then
       local installed = uv.fs_lstat(root .. "/" .. name)
       assert(not installed or installed.type == "directory", "Unsafe plugin path: " .. name)
       if not installed or uv.fs_lstat(root .. "/" .. name .. ".cloning") then
@@ -117,43 +128,55 @@ function M.restore()
   local lock = require("lazy.manage.lock")
   lock.load()
   local pins = vim.deepcopy(lock.lock)
-  local install, update, review = {}, {}, {}
+  local install, update, review, skipped = {}, {}, {}, {}
   for name, item in pairs(config.plugins) do
     local pin = pins[name]
-    if pin and item.url and not item._.is_local then
+    if item._.is_local or not item.url then
+      skipped[#skipped + 1] = "Skip " .. name .. " (local)"
+    elseif not pin then
+      skipped[#skipped + 1] = "Skip " .. name .. " (no lock, use :Lazy install)"
+    else
       local info = git.info(item.dir)
       if not item._.installed or not info or info.commit ~= pin.commit then
         local batch = item._.installed and update or install
         batch[#batch + 1] = name
         review[#review + 1] = name .. " @ " .. pin.commit:sub(1, 10)
+      else
+        skipped[#skipped + 1] = "Skip " .. name .. " (already installed)"
       end
     end
   end
-  if #review == 0 then return vim.notify("No locked plugins need restoration. Use :Lazy install for new entries.") end
-  if vim.fn.confirm("Restore locked plugins?\n" .. table.concat(review, "\n"), "&Restore\n&Cancel", 2) ~= 1 then return end
+  local done = require("renorm.restore").review("Restore locked plugins", review, skipped)
+  if not done then return end
   local path = config.options.lockfile
   local temp = vim.fn.tempname()
+  local failures = {}
   config.options.lockfile = temp
-  local ok, err = pcall(function()
-    for _, batch in ipairs({ update, install }) do
-      if #batch > 0 then
+  for _, batch in ipairs({ update, install }) do
+    if #batch > 0 then
+      local ok, err = pcall(function()
         lock.lock = vim.deepcopy(pins)
         local run = batch == install and require("lazy").install or require("lazy").restore
         run({ plugins = batch, wait = true, lockfile = true, show = false })
-        for _, name in ipairs(batch) do
-          local item = config.plugins[name]
-          local info = git.info(item.dir)
-          assert(info and info.commit == pins[name].commit and not require("lazy.core.plugin").has_errors(item),
-            "Could not restore " .. name .. ". Check :Lazy and retry.")
-        end
+      end)
+      if not ok then
+        for _, name in ipairs(batch) do failures[name] = tostring(err) end
       end
     end
-  end)
+  end
   config.options.lockfile = path
   lock.lock = pins
   vim.fn.delete(temp)
-  if not ok then return vim.notify(tostring(err), vim.log.levels.WARN) end
-  vim.notify("Plugins restored. Reopen the workspace to activate.")
+  for _, name in ipairs(vim.list_extend(install, update)) do
+    local verified, result = pcall(function()
+      local item = config.plugins[name]
+      local info = git.info(item.dir)
+      return info and info.commit == pins[name].commit and not require("lazy.core.plugin").has_errors(item)
+    end)
+    local failure = failures[name]
+    if not verified or not result then failure = failure or "Check :Lazy and retry." end
+    done(name, failure)
+  end
 end
 
 return M

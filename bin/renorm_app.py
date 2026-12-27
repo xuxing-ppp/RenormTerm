@@ -454,7 +454,8 @@ def standalone_nvim(*, browse=None, config_path=None, restore=None):
             elif restore in ("EditorRestorePlugins", "EditorRestoreTools"):
                 # Use a fresh interactive editor, never a maintenance bootstrap.
                 args = ["-u", ROOT / "config/nvim/init.lua", "-i", "NONE",
-                        "--cmd", "let g:renorm_personal_restore = 1", "-c", restore]
+                        "--cmd", f"let g:renorm_personal_restore = '{restore}'",
+                        "-c", "lua require('renorm.restore').start()"]
             else:
                 # Repair even a broken init.lua without sourcing it or starting a project.
                 env["RENORM_CONFIG"] = str(ROOT / "config/nvim")
@@ -465,6 +466,8 @@ def standalone_nvim(*, browse=None, config_path=None, restore=None):
             path = control.clients_dir / uuid.uuid4().hex
             path.mkdir(mode=0o700)
             lifetime.callback(shutil.rmtree, path)
+            if restore:
+                env["RENORM_RESTORE_RESULT"] = str(path / "result")
             child = lifetime.enter_context(sp.Popen(
                 [tool_command("nvim"), *args], env=env, cwd=HOME if restore else None))
             try:
@@ -476,7 +479,13 @@ def standalone_nvim(*, browse=None, config_path=None, restore=None):
                     return child.returncode
                 child.terminate()
                 raise
-        return child.wait()
+        code = child.wait()
+        if restore and not code:
+            try:
+                return renorm_deployment.read_regular(path, "result")[0].decode().strip()
+            except FileNotFoundError:
+                return "Restore closed before completion. Review again to check remaining items."
+        return code
 
 
 def restore_systemd_runtime():
