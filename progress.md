@@ -2,18 +2,26 @@
 
 ## 当前交接
 
-2026-12-28，分支 `refactor/nvim-environment` 已完成第 1 阶段（`112de76`）、第 2 阶段（`cbbf6eb`）、第 3 阶段（`fa6a1bc`）、第 4 阶段（`4f07f0b`）、第 5 阶段（`3dffb5c`）和第 6 阶段（`7aada6b`）。另有独立的 `rb` 修复（`bf1dbba`）。第 7 阶段已在 Mac 与 Ubuntu 验收，试用反馈修订版 `c170e4c` 已在两端部署。
+2026-12-28，分支 `refactor/nvim-environment` 已完成第 1 阶段（`112de76`）、第 2 阶段（`cbbf6eb`）、第 3 阶段（`fa6a1bc`）、第 4 阶段（`4f07f0b`）、第 5 阶段（`3dffb5c`）和第 6 阶段（`7aada6b`）。另有独立的 `rb` 修复（`bf1dbba`）。第 7 阶段已在 Mac 与 Ubuntu 验收，插件适配版 `18b78c7` 已在两端部署。
 
-**下一步**按[计划](plan.md)收集试用反馈。问题在重构分支上修复并按影响范围验证。用户确认试用稳定后再进入第 8 阶段。未合并到 `dev`，未发布。
+**下一步**按[计划](plan.md)收集试用反馈。问题在重构分支上修复并按影响范围验证。用户确认试用稳定后再进入第 8 阶段。未合并到 `dev` 或 `main`，未发布。
 
 - Mac 自带的 Python 3.9.6 不满足要求。可在当前终端临时使用 `export PATH="$HOME/.local/share/uv/python/cpython-3.12-macos-aarch64-none/bin:$PATH"`，已验证 Python 3.12.16，无需安装。
 - 需要 Ubuntu 验证时可从 Mac 用 `ssh xx-ubuntu`，仓库在 `~/Projects/RenormTerm`。先核对 `git status -sb` 和 `git rev-parse --short HEAD`。Ubuntu 工作树仍为 `8d7735c`，第 2 至 7 阶段使用临时源码副本。日常安装版本与 Ubuntu 的源码工作树独立。首次安装测试需要可解析的 Git HEAD，可在独立临时副本中初始化并提交测试快照。SSH 会话没有 Node.js 时可临时把已有的 `~/.nvm/versions/node/v24.21.0/bin` 放入 PATH。使用已装的 Private Neovim 0.13.0。不要改全局环境。
 
 ## 第 7 阶段验收、部署与试用
 
+### 试用反馈 · 默认插件适配与升级修复
+
+- **当前版本** 2026-12-28，Mac 和 Ubuntu 均从 `c170e4c` 升至 `18b78c7`。试用包 ID 为 `034789c3302d064043848fb17cbae9c612331a076d98e80e6a487cd0d39fa3d1`。两端回退包、校验和、之前的个人配置及被替换的插件目录放在 `~/.local/share/renormterm-backups/pre-blink-trial-945cc99dc411/`。试用稳定后可按需移除这份备份。
+- **补全** Mac 上个人 Lazy 已更新到 blink.cmp 的 2.x 主分支代码，旧模板缺少 blink.lib。默认模板声明依赖并继续使用 Lua 匹配。安装时预备依赖供离线首次启动。更新了 6 个核心插件和 4 个个人模板插件的起始版本，已有个人目录仍由用户管理。经同意核对两端未改动的模板并单独应用，Mac 保留原 5 个版本，只增加 blink.lib。Ubuntu 用 Lazy 恢复 4 个更新和新依赖。老模板的手动步骤见[安装说明](docs/installation.md#plugins-and-language-tools)。
+- **核心升级** 首个试用包在两端升级时安全退出，旧安装仍生效。Lazy 安装时会把原有版本写回临时清单，随后按该清单恢复就会选回旧版。现在安装和更新直接使用核心声明中的目标提交，逐个核验。增加离线回归，区分旧版、目标版和上游最新版。安装时同时更新过期的 Tree-sitter 解析器并检查结果，编译工具要求至少 0.26.1。两端 11 个解析器里有 6 个更新。未改动 Shared 软件。
+- **验证** 两端各通过安装与升级、配置 82 项和编辑器 18 项（含新增专项）。真实输入触发候选菜单、Ctrl+Y 选词和折行移动均通过。两端工作区 UI 通过。Mac 首次临时环境缺少原生辅助程序，补入后单测废纸篓和撤销通过，再跑工作区 UI 通过。Ubuntu SSH 默认 nvim 为 0.11，改用现有 Private 0.13 后交接专项通过。GitHub 直连超时，使用本机已有代理完成下载。两端用旧版副本验证核心升级和个人插件恢复，通过后重新构建、校验、预览和部署。
+- **部署后** 两端各核对 10 个核心仓库、6 个个人仓库和 11 个解析器。日常入口、Settings、Manager、偏好与 Private 记录检查通过。实测 Git 行标记、格式化、Markdown 检查、配对和补全。Doctor 重查通过，Mac 14 项语言工具和前置依赖均兼容。Ubuntu 仍缺选装的 texlab 和 chktex。按本轮变更范围未重跑整机验收、性能基准或卸载。
+
 ### 试用反馈 · 语言服务热切换和个人配置入口
 
-- **当前版本** 2026-12-28，Mac 和 Ubuntu 从 `62242d0` 更新到 `c170e4c`。试用包 ID 为 `945cc99dc411a50f1c6d0246b3b9fe42bce965462c60314dd8fcab686a610429`。两端预览无新增、移除或阻塞。部署后已核对实际日常入口、菜单、偏好和 Private 记录。上版回退包及校验和在两端的 `~/.local/share/renormterm-backups/pre-hot-trial-4254dddd301c/`，不需要回退时可删除。
+- **上一版** 2026-12-28，Mac 和 Ubuntu 从 `62242d0` 更新到 `c170e4c`。试用包 ID 为 `945cc99dc411a50f1c6d0246b3b9fe42bce965462c60314dd8fcab686a610429`。两端预览无新增、移除或阻塞。部署后已核对实际日常入口、菜单、偏好和 Private 记录。上版回退包及校验和在两端的 `~/.local/share/renormterm-backups/pre-hot-trial-4254dddd301c/`，不需要回退时可删除。
 - **Languages** 旧开关与软件维护共用空闲限制。现在只接受内置语言服务和自动检查的布尔值，保留维护锁及原配置快照检查。启动和保存共用执行计划中已验证的工具，不变更软件来源和路径。保存后通知所有可达的工作区，未收到通知的编辑器重开后读取。Tinymist 正在服务预览时延后关闭，预览和同步收尾后释放。自管的个人服务不受开关控制。Manager 的软件操作仍需空闲。
 - **插件和工具** Settings → Editor 直接打开个人配置文件、目录或 Lazy。Packages → Language Tools 分组列出语言服务、格式化与检查工具、Typst 集成。旧版 Markdown 和 LaTeX 插件配置只在加载时读开关。经用户明确同意并逐字核对，已单独更新两端完全未改动的个人 `plugins.lua` 至新模板。其余个人文件保持原样。正常升级仍不覆盖个人配置。
 - **验证** 两端各通过 296 项回归（前轮八组及 editor-extensions）。Mac 工作区界面测试通过。Ubuntu 该套件最后的格式化测试因 SSH 环境缺少工具路径失败，临时加入现有 plan-commands 目录后单跑 `features-config.lua` 通过。真实终端发现包表格漏绘标题，修正后两端 48 项 Manager 回归及部署前后菜单实测通过。实测采用隔离的设置和工作区，调用实际 Neovim、Pyright、Ruff、Tinymist 进程，模拟预览占用后确认释放。预览和同步由工作区专项覆盖，未跑真实预览窗口与热切换的联动全流程，未重复主机全量和卸载验收。Ubuntu 仍未安装 chktex 和 texlab。
