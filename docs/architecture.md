@@ -280,23 +280,15 @@ Zellij frame hue and Neovim's `background` when a workspace is opened. Theme
 changes are saved only; an existing workspace keeps its current theme until
 it is reopened.
 
-`renorm.usercfg` owns the optional public Neovim settings. It reads the native
-`init.lua` and `after/ftplugin` files with Treesitter static extraction, without
-executing them. Only direct declarations for a small native options/mappings
-whitelist are applied; unsupported or dynamic content is ignored. Public files
-are outside RenormTerm's managed configuration and are never rewritten.
-RenormTerm-specific preferences remain in the Settings store.
-
-The same static extractor and validator serve optional filetype-local settings.
-A `FileType` autocmd registered after Neovim's native filetype and indent
-autocommands reads public `after/ftplugin/<component>.lua` for each dotted
-component. Only `vim.opt_local`/`vim.bo` declarations for four buffer-local
-options are supported. Settings write only the target buffer's local scope;
-successfully applied option names are appended to native `b:undo_ftplugin`, so
-native undo handles filetype changes without a separate state machine. Only
-listed normal edit buffers are supported, so terminals, pickers, help and
-other internal buffers are unaffected. Public filetype files remain outside
-RenormTerm ownership.
+`renorm.personal` seeds the private editor directory only when it creates
+that directory. Normal editor startup initializes the workspace first, adds
+the trusted personal directory and its `after/` to the runtime path, then runs
+the user's `init.lua`. The application never imports standalone Neovim settings.
+The browser, bootstrap and maintenance check skip the personal entry. Both
+maintenance paths also suppress project-local Lazy specs. Workspace UI
+actions reuse the originating editor. Standalone repairs use the same verified
+Neovim command and startup registration as the browser, with `--clean`.
+The maintenance lock is released as soon as the child has been registered.
 
 `renorm.toolcfg` bridges optional public configuration only for tools without
 automatic user-level discovery: markdownlint-cli2 receives a base `--config`

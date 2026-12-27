@@ -195,7 +195,9 @@ explicitly.
 
 Open Settings with `renorm settings` or the workspace shortcut `,` to configure
 appearance, editor and preview preferences. Theme changes take effect when a
-workspace is reopened.
+workspace is reopened. Open **Editor → Personal configuration** for a commented
+[personal Neovim configuration](docs/installation.md#editor-configuration-layers).
+It lives in `~/.config/renormterm/editor/` by default and survives upgrades.
 
 See [Installation and dependency management](docs/installation.md) for
 provisioning, provider choices, validation, updates and removal.

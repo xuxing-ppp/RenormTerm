@@ -237,10 +237,6 @@ def nvim_env(runtime=RUNTIME_DATA):
         ("XDG_STATE_HOME", STATE), ("XDG_CACHE_HOME", CACHE),
     ):
         env[key] = str(path.parent)
-    # The child isolates its own XDG tree; resolve the user's native Neovim init
-    # from the launch environment before that isolation takes effect.
-    env["RENORM_USER_NVIM_INIT"] = str(
-        xdg("XDG_CONFIG_HOME", HOME / ".config") / "nvim/init.lua")
     if RUNTIME.is_dir():
         env["XDG_RUNTIME_DIR"] = str(RUNTIME)
     else:
@@ -434,28 +430,36 @@ def browse(directory="."):
     raise RuntimeError("The file browser returned an unknown action")
 
 
-def run_browser(args):
-    """Keep the browser visible to maintenance after releasing the startup lock."""
-    if not os.environ.get("ZELLIJ"):
+def standalone_nvim(*, browse=None, config_path=None):
+    """Register the child under the startup lock, then release it before waiting."""
+    if browse and not os.environ.get("ZELLIJ"):
         renorm_title.set_title("RenormTerm | Browse")
     with ExitStack() as lifetime:
-        with runtime_start(sys.modules[__name__], "browse"):
+        with runtime_start(sys.modules[__name__], "browse", recover=bool(browse)):
             env = nvim_env()
-            env["RENORM_BROWSE_RESULT"], env["RENORM_BROWSE_START"] = args[:2]
-            env["RENORM_BROWSE_MODE"] = args[2] if len(args) > 2 else "shell"
             control = manager()
-            workspace = os.environ.get("ZELLIJ_SESSION_NAME") or os.environ.get("RENORM_WORKSPACE")
-            if workspace:
-                with control.locked() as index:
-                    record = index["workspaces"].get(workspace)
-                if record:
-                    env["RENORM_PROJECT_ROOT"] = record["path"]
+            if browse:
+                env["RENORM_BROWSE_RESULT"], env["RENORM_BROWSE_START"] = browse[:2]
+                env["RENORM_BROWSE_MODE"] = browse[2] if len(browse) > 2 else "shell"
+                workspace = os.environ.get("ZELLIJ_SESSION_NAME") or os.environ.get("RENORM_WORKSPACE")
+                if workspace:
+                    with control.locked() as index:
+                        record = index["workspaces"].get(workspace)
+                    if record:
+                        env["RENORM_PROJECT_ROOT"] = record["path"]
+                args = ["-u", ROOT / "config/nvim/init.lua"]
+            else:
+                # Repair even a broken init.lua without sourcing it or starting a project.
+                env["RENORM_CONFIG"] = str(ROOT / "config/nvim")
+                args = ["--clean", "-i", "NONE", "--cmd", "set nomodeline",
+                        "--cmd", 'lua dofile(vim.env.RENORM_CONFIG .. "/lua/renorm/personal.lua").prepare()',
+                        "--", config_path]
             control.private(control.clients_dir)
             path = control.clients_dir / uuid.uuid4().hex
             path.mkdir(mode=0o700)
             lifetime.callback(shutil.rmtree, path)
             child = lifetime.enter_context(sp.Popen(
-                [tool_command("nvim"), "-u", ROOT / "config/nvim/init.lua"], env=env))
+                [tool_command("nvim"), *args], env=env))
             try:
                 control.write_json(path / "client.json", {
                     "project": "browse", "pid": child.pid,
@@ -1650,7 +1654,7 @@ def main():
         os.environ.update(editor_env())
         return view(*args)
     if action == "_browse":
-        return run_browser(args)
+        return standalone_nvim(browse=args)
     if action == "_edit":
         # The workspace already prepared the plan before creating its editor.
         env = nvim_env()

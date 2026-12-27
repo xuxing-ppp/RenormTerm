@@ -511,16 +511,14 @@ sections, `r` to reset the current setting, `R` to open reset choices for the
 current setting, section or all settings, Esc to return to navigation, and `q`
 to close.
 
-Settings are stored only in `settings.json`. RenormTerm also statically extracts
-supported native options and mappings from Neovim's public `init.lua` and reads
-public `after/ftplugin/<filetype>.lua` files; see
-[editor configuration layers](installation.md#editor-configuration-layers) for
-the whitelist, mixed-config example and error behavior. `local.lua` is
-deprecated from v0.2.2 and is no longer loaded or modified; RenormTerm-specific
-preferences belong in Settings, while native editor settings can be moved to
-the public Neovim configuration. External tool public configuration paths are
-listed in
-[public external tool configuration](installation.md#public-external-tool-configuration).
+**Editor → Personal configuration** opens your own Neovim `init.lua` or its
+directory. You can also press Enter on the Manager Overview page. Inside a
+workspace, close the menu to continue editing in the existing editor. Outside
+a workspace, quit the clean Neovim window with `:q` to return to the menu.
+Restart the workspace to load changes. Resetting preferences in `settings.json`
+leaves your personal files intact. See [editor configuration layers](installation.md#editor-configuration-layers)
+for examples and recovery, and [external tool configuration](installation.md#public-external-tool-configuration)
+for language tool settings.
 
 Zellij draws a native frame around tiled panes: the focused pane uses the
 RenormTerm cyan accent and inactive panes a low-contrast gray. The frame palette

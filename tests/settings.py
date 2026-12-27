@@ -287,7 +287,7 @@ class SettingsUITests(unittest.TestCase):
         self.assertEqual(len(ui.rows()), 1)
         ui.section = 1
         self.assertEqual([row["kind"] for row in ui.rows()],
-                         ["tab_icons", "temporary_file_tabs"])
+                         ["tab_icons", "temporary_file_tabs", "personal"])
         ui.section = 2
         rows = ui.rows()
         self.assertEqual(len(rows), len(EXPECTED) + 1)
@@ -369,7 +369,7 @@ class SettingsUITests(unittest.TestCase):
         fake, app = self.workspace(icons=True)
         ui = renorm_settings_ui.SettingsUI(app)
         ui.section = 1
-        icons, tabs = ui.rows()
+        icons, tabs, _ = ui.rows()
         ui._save(icons, "off")
         self.assertFalse(fake.icons)
         ui._save(tabs, "off")
@@ -377,6 +377,39 @@ class SettingsUITests(unittest.TestCase):
         self.assertFalse(renorm_settings.read(self.config, ROOT)[0]["temporary_file_tabs"])
         self.assertTrue(any("apply_tab_icons(false)" in call for call in fake.calls))
         self.assertTrue(any("promote_all()" in call for call in fake.calls))
+
+    def test_personal_action_reuses_editor_and_does_not_save_or_reset(self):
+        fake, app = self.workspace()
+        ui = renorm_settings_ui.SettingsUI(app)
+        ui.prompt = mock.Mock()
+        ui.prompt.choose.side_effect = ["file", "directory"]
+        ui._handle("2")
+        ui._select_row(2)
+        ui._handle("\n")
+        self.assertIn("open('file')", fake.calls[-2])
+        self.assertIn("open('directory')", fake.calls[-1])
+        ui._handle("r")
+        self.assertFalse((self.config / "settings.json").exists())
+
+    def test_personal_action_shows_path_if_workspace_editor_is_unavailable(self):
+        fake, app = self.workspace(editor_failure=True)
+        prompt = mock.Mock()
+        prompt.choose.return_value = "file"
+        renorm_settings_ui.personal_configuration(app, prompt)
+        self.assertIn(str(self.config / "editor/init.lua"), prompt.confirm.call_args.args[0])
+        self.assertEqual(len(fake.calls), 1)
+
+    def test_standalone_repair_restores_menu_on_failure(self):
+        app = self.app()
+        app.standalone_nvim = mock.Mock(side_effect=RuntimeError("Unavailable"))
+        prompt = mock.Mock()
+        prompt.choose.return_value = "directory"
+        with mock.patch.object(renorm_settings_ui, "curses") as terminal:
+            renorm_settings_ui.personal_configuration(app, prompt)
+        app.standalone_nvim.assert_called_once_with(config_path=self.config / "editor")
+        terminal.reset_prog_mode.assert_called_once()
+        self.assertEqual(prompt.mouse.enable.call_args_list, [mock.call(False), mock.call(True)])
+        self.assertIn("Unavailable", prompt.confirm.call_args.args[0])
 
     def test_reset_applies_default_tab_icons(self):
         renorm_settings.set_value(self.config, ROOT, "tab_icons", False)

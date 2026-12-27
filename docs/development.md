@@ -30,10 +30,9 @@ python3 -B tests/unicode-display.py
 
 `tests/settings.py` covers the preference store, migration, preview catalog and
 the Settings UI/PTY smoke test. `bash tests/user-config.sh` requires the
-installed editor runtime and checks the public Treesitter extractor, whitelist,
-startup warning aggregation, mixed native `init.lua` behavior, legacy
-`local.lua` being ignored, and public `after/ftplugin` precedence, undo,
-isolation and internal-buffer guards. `tests/tool-config.lua` checks the
+installed editor runtime and checks personal template creation, file and link
+preservation, native Lua and filetype settings, pairing, unsaved buffers,
+configuration errors, and maintenance and browser isolation. `tests/tool-config.lua` checks the
 read-only public external tool settings filter and startup warning aggregation.
 `bash tests/markdownlint-config.sh` requires the installed editor runtime and
 validation state and checks `--no-globs` diagnostic safety, workspace-root-only

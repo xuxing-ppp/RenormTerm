@@ -2,18 +2,8 @@ local source = debug.getinfo(1, "S").source:sub(2)
 local config = vim.fn.fnamemodify(source, ":p:h")
 vim.opt.rtp:prepend(config)
 local bootstrap = vim.env.RENORM_BOOTSTRAP
-local usercfg = not bootstrap and require("renorm.usercfg")
-if usercfg then usercfg.start() end
 vim.g.mapleader = " "
 vim.g.maplocalleader = "\\"
-vim.opt.number = true
-vim.opt.cursorline = true
-vim.opt.signcolumn = "yes"
-vim.opt.splitright = true
-vim.opt.splitbelow = true
-vim.opt.mouse = "a"
-vim.opt.timeoutlen = 350
-vim.opt.whichwrap:append({ "<", ">", "[", "]" })
 vim.opt.backupdir:remove(".")
 
 require("renorm.clipboard").setup()
@@ -54,10 +44,6 @@ require("lazy").setup({
 if bootstrap ~= "1" then
   require("renorm.editor").setup()
 end
-if usercfg then
-  local ok, failure = pcall(usercfg.finish)
-  if not ok then
-    vim.notify("RenormTerm user configuration could not be loaded: " .. tostring(failure), vim.log.levels.WARN)
-  end
-  usercfg.setup_ftplugin()
+if not bootstrap then
+  require("renorm.personal").load()
 end

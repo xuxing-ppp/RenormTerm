@@ -212,43 +212,29 @@ class CatalogTests(unittest.TestCase):
             with self.assertRaises(json.JSONDecodeError):
                 Catalog(root)
 
-    def test_legacy_component_defaults_match_neovim(self):
-        try:
-            nvim = load_app().tool_command("nvim")
-        except (OSError, RuntimeError):
-            self.skipTest("A compatible configured Neovim is required for the cross-language smoke test")
-        languages = ("c", "json", "toml", "typst")
+    def test_legacy_component_defaults_are_rejected(self):
+        with self.assertRaisesRegex(RuntimeError, "Unsupported configuration version"):
+            self.catalog.normalized({"version": 2, "languages": {"c": {"lsp": True}}})
+
+    def test_component_preferences_match_neovim(self):
+        nvim = shutil.which("nvim")
+        if not nvim:
+            self.skipTest("Neovim is not installed")
         cases = []
         for settings in ({}, {"lsp": True}, {"lsp": False},
                          {"lsp": True, "formatter": False},
                          {"lsp": False, "formatter": True}):
-            config = {"version": 2, "languages": {name: settings for name in languages}}
-            config["languages"]["markdown"] = {"linter": True}
-            cases.append({"config": config,
-                          "expected": self.catalog.normalized(config)["languages"]})
+            config = self.catalog.default_config()
+            for name in ("c", "json", "toml", "typst"):
+                config["languages"][name].update(settings)
+            config["languages"]["markdown"]["linter"] = True
+            cases.append(self.catalog.normalized(config)["languages"])
         with TemporaryDirectory() as directory:
             base = Path(directory)
             (base / "cases.json").write_text(json.dumps(cases))
-            catalog = json.loads((ROOT / "deps/catalog.json").read_text())
-            status = {
-                "version": 2,
-                "config": __import__("hashlib").sha256(
-                    (base / "config.json").read_bytes().rstrip(b"\n")).hexdigest()
-                if (base / "config.json").is_file() else "",
-                "context": "inheritance-test",
-                "environment": {},
-                "targets": {},
-                "platform": "darwin",
-                "features": {item["id"]: True for item in catalog.get("features", [])},
-                "components": {
-                    item["id"]: {role: True for role in item.get("components", {})}
-                    for item in catalog.get("languages", [])
-                },
-            }
-            (base / "validation.json").write_text(json.dumps(status))
             env = dict(os.environ, RENORM_ROOT=str(ROOT), NVIM_APPNAME="renormterm/nvim",
-                       RENORM_STATE=directory,
-                       RENORM_VALIDATION_CONTEXT="inheritance-test",
+                       RENORM_PLAN=str(base / "execution-plan.json"),
+                       RENORM_SCHEMA=str(renorm_deps.DEPENDENCY_SCHEMA_VERSION),
                        NVIM_LOG_FILE=str(base / "nvim.log"), XDG_RUNTIME_DIR=directory)
             for name in ("CONFIG", "DATA", "STATE", "CACHE"):
                 env[f"XDG_{name}_HOME"] = directory
@@ -445,7 +431,7 @@ class InstallConfigurationTests(unittest.TestCase):
         self.base.joinpath("state/renormterm").mkdir(parents=True)
 
 
-    def test_nvim_child_receives_original_user_init_path(self):
+    def test_nvim_child_uses_only_private_config_root(self):
         original = self.base / "original xdg"
         runtime = self.base / "runtime"
         (runtime / "tools").mkdir(parents=True)
@@ -453,7 +439,7 @@ class InstallConfigurationTests(unittest.TestCase):
                 "RENORM_ORIGINAL_XDG_CONFIG_HOME": str(original),
                 "PATH": os.environ.get("PATH", "")}):
             env = self.app.nvim_env(runtime)
-        self.assertEqual(env["RENORM_USER_NVIM_INIT"], str(original / "nvim/init.lua"))
+        self.assertNotIn("RENORM_USER_NVIM_INIT", env)
         self.assertEqual(env["XDG_CONFIG_HOME"], str(self.app.CONFIG.parent))
 
 

@@ -180,7 +180,14 @@ local plugins = {
   { "MeanderingProgrammer/render-markdown.nvim", ft = "markdown", config = function()
     require("renorm.markdown").setup(false)
   end },
-  { "nvim-mini/mini.pairs", event = "InsertEnter", opts = {} },
+  { "nvim-mini/mini.pairs", event = "InsertEnter", opts = {
+    -- Only pair before whitespace (including EOL), closing brackets or punctuation.
+    mappings = {
+      ["("] = { neigh_pattern = "^[^\\].*[%s%)%]%},;:]$" },
+      ["["] = { neigh_pattern = "^[^\\].*[%s%)%]%},;:]$" },
+      ["{"] = { neigh_pattern = "^[^\\].*[%s%)%]%},;:]$" },
+    },
+  } },
   { "lewis6991/gitsigns.nvim", event = { "BufReadPre", "BufNewFile" }, opts = {} },
   { "akinsho/bufferline.nvim", event = "VimEnter", config = function(_, opts)
     require("bufferline").setup(opts)

@@ -50,6 +50,47 @@ def _remote(app, session, expression):
     return value
 
 
+def personal_configuration(app, prompt):
+    """Shared action for Settings and Manager, independent of stored preferences."""
+    directory = app.CONFIG / "editor"
+    choice = prompt.choose("Personal Neovim configuration", [
+        ("file", "Open init.lua"),
+        ("directory", "Open configuration directory"),
+        ("path", "Show path and editing tips"),
+    ])
+    if not choice:
+        return ""
+    entry = directory / "init.lua"
+    if choice == "path":
+        prompt.confirm(f"{entry} — Edit options and keymaps here. Reopen the workspace to apply changes.",
+                       [("back", "Back")], "back", ())
+        return ""
+    target = directory if choice == "directory" else entry
+    try:
+        session = app.manager().origin()
+        if session:
+            expression = """luaeval("require('renorm.personal').open('%s')")""" % choice
+            if _remote(app, session, expression) != "1":
+                raise RuntimeError("Could not open in the workspace editor")
+            return "Opened in workspace. Close this menu to edit."
+        prompt.mouse.enable(False)
+        curses.def_prog_mode()
+        curses.endwin()
+        try:
+            code = app.standalone_nvim(config_path=target)
+        finally:
+            curses.reset_prog_mode()
+            prompt.screen.clear()
+            prompt.screen.refresh()
+            prompt.mouse.enable(True)
+        if code:
+            raise RuntimeError(f"Neovim exited with status {code}")
+        return "Reopen the workspace to apply changes."
+    except (OSError, RuntimeError, ValueError, sp.SubprocessError) as error:
+        prompt.confirm(f"{target} — {error}", [("back", "Back")], "back", ())
+        return ""
+
+
 class SettingsUI:
     def __init__(self, app):
         self.app = app
@@ -120,6 +161,10 @@ class SettingsUI:
                 "readonly": False,
                 "note": "",
             })
+            rows.append({
+                "kind": "personal", "label": "Personal configuration",
+                "value": "open", "options": [("open", "Open…")], "readonly": True,
+            })
         else:
             for ext in sorted(self.catalog):
                 entry = self.catalog[ext]
@@ -147,6 +192,9 @@ class SettingsUI:
             return values.index(row["value"])
         except ValueError:
             return 0
+
+    def _open_personal(self):
+        self._report(personal_configuration(self.app, self.prompt))
 
     def _change(self, row, step=1):
         if self.read_only() or row["readonly"]:
@@ -231,6 +279,8 @@ class SettingsUI:
         if not rows:
             return
         row = rows[min(self.row, len(rows) - 1)]
+        if row["kind"] == "personal":
+            return
         if row["readonly"]:
             self.notice = "This setting is overridden for the current session"
             self.notice_role = "warning"
@@ -341,10 +391,16 @@ class SettingsUI:
         if key in ("\n", "\r", curses.KEY_ENTER):
             if self.focus == "nav":
                 self.focus = "content"
+            elif rows and rows[self.row]["kind"] == "personal":
+                self._open_personal()
             return False
         if key == " ":
             if self.focus == "content" and rows:
-                self._change(rows[min(self.row, len(rows) - 1)], 1)
+                row = rows[min(self.row, len(rows) - 1)]
+                if row["kind"] == "personal":
+                    self._open_personal()
+                else:
+                    self._change(row, 1)
             return False
         if key in (curses.KEY_UP, "k"):
             if self.focus == "nav":
@@ -470,7 +526,10 @@ class SettingsUI:
             self.hits.append((y, y + 1, content_x, width - 2,
                               lambda _x, index=index: self._select_row(index)))
             y += 1
-            if focused:
+            if focused and row["kind"] == "personal":
+                prompt.put(y, content_x + 2, "Enter to open init.lua or its directory", "hint")
+                y += 1
+            elif focused:
                 line = "   ".join(
                     ("(•) " if value == row["value"] else "( ) ") + label
                     for value, label in row["options"])
@@ -524,6 +583,8 @@ class SettingsUI:
     def _select_row(self, index):
         self.row = index
         self.focus = "content"
+        if self.rows()[index]["kind"] == "personal":
+            self._open_personal()
 
     def _mouse_value(self, row, value):
         if not self.read_only() and not row["readonly"]:

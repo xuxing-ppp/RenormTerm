@@ -750,152 +750,55 @@ workspace. Stored preferences live in
 `${XDG_CONFIG_HOME:-$HOME/.config}/renormterm/settings.json`. See the
 [user guide](user-guide.md#settings) for the settings and keys.
 
-RenormTerm-specific features are configured through Settings. Optional public
-configuration uses files owned by Neovim or the relevant external tool;
-RenormTerm reads them without modifying them.
-
 ### Editor configuration layers
 
-RenormTerm reads Neovim's native
-`${XDG_CONFIG_HOME:-$HOME/.config}/nvim/init.lua` and
-`after/ftplugin/<filetype>.lua` through a small static whitelist. This is the
-same configuration standalone Neovim uses for plugins, modules and personal
-settings. RenormTerm never creates, writes, migrates, chmods or removes these
-files; upgrades and uninstall do not touch them.
+Open **Settings → Editor → Personal configuration** or **Manager → Overview**
+and press Enter. Choose the entry file, browse the directory or show the path.
+The default entry is `~/.config/renormterm/editor/init.lua`. With XDG it is
+`${XDG_CONFIG_HOME:-$HOME/.config}/renormterm/editor/init.lua`.
 
-The supported public declarations override built-in RenormTerm editor behavior.
-Dependency providers, feature availability, plugin loading, formatting,
-diagnostics, LSP activation, theme, tabline, sidebar, terminals and preview
-behavior remain RenormTerm internals. RenormTerm-specific switches previously
-placed in `local.lua` are managed in Settings.
+The first editor launch or explicit configuration open creates a commented
+starter only when the entire `editor/` directory is absent. Keep the file
+empty to use no starter settings. Existing directories, Git checkouts and
+symlinks are never seeded. Reopening a workspace uses your saved file, even
+after an application upgrade. Both uninstall modes leave the personal
+directory alone. The neighboring `renormterm/nvim` link belongs to the
+application. Keep your changes in `editor/`.
 
-`local.lua` in the RenormTerm configuration directory is deprecated from
-v0.2.2 and is no longer loaded. RenormTerm does not delete, migrate, back up or
-rewrite it. Move any native editor options or mappings you still need into the
-public Neovim configuration, move RenormTerm-specific preferences into Settings,
-then remove the old file yourself if desired. Default uninstall keeps its
-existing handling of recognized `local.lua` files.
+Both Private and Shared Neovim load the same personal Lua after core setup.
+Only use code you trust. It runs with your account's permissions. Use a
+directory you own with private permissions (700) and a regular file you own
+(600). Check linked targets before loading them. RenormTerm does not import
+or migrate `~/.config/nvim/init.lua`, its filetype scripts, or the deprecated
+`renormterm/local.lua`. Copy the parts you want into your personal directory.
 
-#### Public `init.lua` is statically extracted
-
-RenormTerm parses the public file with the bundled Treesitter Lua parser and
-reads only direct, top-level declarations with statically known values. It does
-not execute the file. This is a static extraction of supported declarations,
-**not** a complete inheritance of Neovim's final runtime state: values computed
-at runtime, settings inside functions or conditionals, autocommands and plugin
-configuration are ignored without warnings. Plugin managers, `require`,
-arbitrary Lua functions and other normal `init.lua` content can remain; they do
-not need to be moved to another file. Standalone Neovim continues to execute
-the whole file normally, so content outside the subset only affects RenormTerm
-by being absent.
-
-A realistic mixed example:
+For example, add the following to `editor/init.lua` to display relative line
+numbers and load a module you created in `editor/lua/options.lua`.
 
 ```lua
--- ~/.config/nvim/init.lua
-local ok_lazy, lazy = pcall(require, "lazy")
-if ok_lazy then
-  lazy.setup({
-    { "folke/tokyonight.nvim", lazy = false, priority = 1000 },
-    { "numToStr/Comment.nvim", opts = {} },
-  })
-end
-require("my.plugin.config")
-
--- Extracted by RenormTerm: direct, top-level and statically known.
-vim.opt.number = true
 vim.opt.relativenumber = true
-vim.opt.wrap = false
-vim.opt.expandtab = true
-vim.opt.shiftwidth = 2
-vim.opt.scrolloff = 4
-vim.opt.hlsearch = true
-vim.keymap.set("n", "<Esc>", "<cmd>nohlsearch<CR>", { silent = true, desc = "Clear search" })
-
--- Ignored by RenormTerm's extractor; still used by standalone Neovim.
-local width = 4
-vim.opt.tabstop = width
-if vim.fn.has("macunix") == 1 then
-  vim.opt.clipboard = "unnamedplus"
-end
-vim.api.nvim_create_autocmd("BufWritePost", { command = "echo 'saved'" })
+require("options")
 ```
 
-`<leader>` in an extracted mapping uses RenormTerm's own leader Space, not a
-`mapleader` declared only in the standalone `init.lua`.
+For Python-specific settings, create `editor/after/ftplugin/python.lua`.
 
-#### Supported whitelist
+```lua
+vim.opt_local.shiftwidth = 4
+vim.opt_local.expandtab = true
+```
 
-The whitelist accepts these `vim.opt.<name> = value` and
-`vim.o.<name> = value` declarations with literal values:
+Keep RenormTerm's Space menu, file tabs, workspace lifecycle and plugin
+manager initialization intact. This entry supports native options, mappings,
+Lua modules and autocommands. A complete external distribution may configure
+the same plugins or intercept workspace actions. Personal plugin installation
+and language tool management have not moved to this entry yet.
 
-- Display and editing: `number`, `relativenumber`, `wrap`, `linebreak`,
-  `breakindent`, `cursorline`, `cursorcolumn`, `list`, `listchars`, `scrolloff`,
-  `sidescrolloff`.
-- Search and indentation: `hlsearch`, `incsearch`, `ignorecase`, `smartcase`,
-  `showmatch`, `expandtab`, `tabstop`, `shiftwidth`, `softtabstop`,
-  `splitright`, `splitbelow`.
-
-Booleans require boolean literals; integer options require valid integers;
-`listchars` accepts a string or a table of string values with keys `tab`,
-`trail`, `nbsp`, `extends`, `precedes`, `conceal`, `eol` or `space`. Literal
-tables use identifier keys.
-
-Mappings use top-level static `vim.keymap.set(mode, lhs, rhs, opts)` calls with
-string LHS/RHS, optional static table options, and modes `n`, `x` or `v`
-(`v` expands to visual and select modes). Supported options are `remap`,
-`nowait`, `silent`, `script`, `expr`, `desc` and `replace_keycodes` with boolean
-values except string `desc`. Dynamic RHS expressions/functions and callbacks are
-not extracted. Ordinary Neovim default mappings may be overridden. RenormTerm
-rejects mappings that conflict with its own mappings, including normalized key
-aliases, leader expansion and prefix conflicts in overlapping modes. The
-whitelist is a supported interface and compatibility boundary, not a security
-sandbox: a static RHS is still a normal Neovim mapping and may execute Ex or Lua
-when pressed.
-
-#### Filetype-specific `after/ftplugin`
-
-RenormTerm reads public files from
-`${XDG_CONFIG_HOME:-$HOME/.config}/nvim/after/ftplugin/<filetype>.lua`.
-Only four buffer-local whitelist options are supported: `expandtab`, `tabstop`,
-`shiftwidth` and `softtabstop`, using top-level static
-`vim.opt_local.<option> = <literal>` or `vim.bo.<option> = <literal>`
-declarations. Mappings, autocommands, plugin configuration, window/global
-options, RenormTerm-specific switches and other runtime directories such as
-`ftplugin/`, `after/indent/`, `after/syntax/` and `after/plugin/` are not read.
-
-For each ordinary edited buffer, Neovim's native `ftplugin` and indent loading
-runs first, then public component files in component order. Dotted filetypes
-follow Neovim's component order: `alpha.beta` loads `alpha.lua`, then
-`beta.lua`; literal `alpha.beta.lua` is not loaded. Settings use buffer-local
-scope only and never change global defaults or other buffers. RenormTerm
-appends recovery commands such as `setlocal expandtab< tabstop<` to
-`b:undo_ftplugin` only for successfully applied options. Changing the buffer's
-filetype triggers Neovim's native undo, so old filetype-local values reset to
-global inheritance before the next native and public configuration is loaded.
-Merely switching buffers or windows does not reapply settings.
-
-Only normal listed edit buffers are considered, so terminals, menus, pickers,
-help pages, preview scratch buffers and pristine welcome buffers are unaffected
-even if a file with their internal filetype name exists. Neovim's own
-`$VIMRUNTIME` filetype behavior and standalone `after/ftplugin` continue to work
-normally.
-
-#### Reading and errors
-
-- Missing public files are silent. Public files are read only, never executed.
-- Unsupported public content, non-whitelist options and dynamic declarations are
-  silently ignored; other static declarations in the same file still apply.
-- Recognized public declarations with invalid values or protected mappings are
-  skipped individually with a warning. Duplicate assignments apply in source
-  order; the last valid assignment wins, while a later invalid one does not erase
-  an earlier valid value.
-- An unreadable public file, unavailable Lua parser or Lua syntax error warns and
-  skips that file. A public `init.vim` is not read.
-- Public settings are applied sequentially without a rollback transaction. A
-  runtime application failure warns and skips that operation; earlier valid
-  declarations remain effective. Warnings include the file path and line when
-  available and never prevent RenormTerm from starting.
+If the file contains a syntax or runtime error, startup reports its path.
+Earlier Lua changes can still be active. From a terminal outside the workspace
+run `renorm settings` and open the file in a clean editor, then restart the
+workspace. If Neovim is unavailable, choose **Show path and editing tips**
+and use another editor. Maintenance and the standalone folder chooser skip
+personal Lua. Resetting Settings leaves this directory untouched.
 
 ### Public external tool configuration
 

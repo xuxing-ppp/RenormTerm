@@ -20,6 +20,7 @@ from threading import Event
 import renorm_config
 import renorm_deps
 import renorm_manager
+import renorm_settings_ui
 from renorm_display import clip, display_width, graphemes, wrap
 from renorm_prompt import (ESCAPE, PALETTES, MouseInput, Prompt, clean,
                            printable_input, terminal_ui, wheel_delta)
@@ -471,7 +472,8 @@ class ManagerUI:
         else:
             report, error = self._overview()
             if error:
-                return entries + [{"kind": "text", "role": "error", "text": error}]
+                entries.append({"kind": "text", "role": "error", "text": error})
+                return entries + self._configuration_entries()
             warnings = report["warnings"]
             if not any(item["severity"] == "error" or item["code"] == "not-checked"
                        for item in warnings):
@@ -499,8 +501,14 @@ class ManagerUI:
             if python.get("environment"):
                 entries.append({"kind": "text", "role": "hint",
                                 "text": "RENORM_PYTHON  " + str(python["environment"])})
-        entries.append({"kind": "heading", "text": "Configuration"})
+        return entries + self._configuration_entries()
+
+    def _configuration_entries(self):
+        entries = [{"kind": "heading", "text": "Configuration"}]
         entries.append({"kind": "text", "text": str(renorm_config.config_path(self.app))})
+        entries.append({"kind": "action", "id": "personal", "label": "Personal configuration",
+                        "detail": str(self.app.CONFIG / "editor" / "init.lua"),
+                        "payload": {"kind": "action", "action": "personal"}})
         if self.config_conflict:
             entries.append({"kind": "text", "role": "warning",
                             "text": "Configuration changed in another session. Press r to reload."})
@@ -917,7 +925,7 @@ class ManagerUI:
     def _move(self, delta, entries=None, page=None):
         entries = self._entries() if entries is None else entries
         selectable = self._selectable_ids(entries)
-        if not selectable:
+        if not selectable or self.page == "overview":
             key = self._view_key()
             self.scroll[key] = max(0, self.scroll.get(key, 0) + (page or delta))
             return
@@ -1033,7 +1041,7 @@ class ManagerUI:
         if self.menu_focus:
             return "↑↓ / 1–4 Preview   Enter or click Open"
         if self.page == "overview":
-            return "↑↓ Scroll   Esc Menu"
+            return "↑↓ Scroll   Enter Personal configuration   Esc Menu"
         if self.page == "maintenance":
             return "↑↓ Move   Enter Select   Space Toggle item   Esc Menu"
         if width < 67:
@@ -1097,7 +1105,7 @@ class ManagerUI:
         room = max(1, height - body_start - 3)
         key = self._view_key()
         scroll = self.scroll.get(key, 0)
-        if selected_visual is not None:
+        if selected_visual is not None and self.page != "overview":
             if selected_visual < scroll:
                 scroll = selected_visual
             elif selected_visual >= scroll + room:
@@ -1440,7 +1448,9 @@ class ManagerUI:
 
     def _run_action(self, payload):
         action = payload.get("action")
-        if action == "back":
+        if action == "personal":
+            self._set_notice(renorm_settings_ui.personal_configuration(self.app, self._prompt))
+        elif action == "back":
             self.detail = None
             self.mode = "main"
             self._set_notice("")

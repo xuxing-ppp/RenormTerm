@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Standalone Manager services, configuration review and curses entry checks."""
 
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import redirect_stdout
 import curses
 import fcntl
@@ -412,6 +412,19 @@ class ManagerTests(unittest.TestCase):
             other = renorm_manager_ui.ManagerUI(self.app)
             other._toggle_feature(next(iter(self.catalog.features)))
             self.assertEqual(other._entries()[0]["kind"], "heading")
+
+    def test_personal_configuration_available_while_loading(self):
+        ui = renorm_manager_ui.ManagerUI(self.app)
+        ui.menu_focus = False
+        ui._loading = Future()
+        self.assertIn(str(self.app.CONFIG / "editor/init.lua"), ui._selected_entry()["detail"])
+        ui._move(1)
+        self.assertEqual(ui.scroll[ui._view_key()], 1)
+        with patch.object(renorm_manager_ui.renorm_settings_ui, "personal_configuration",
+                          return_value="Opened") as action:
+            ui._handle("\n")
+            action.assert_called_once_with(self.app, ui._prompt)
+        self.assertEqual(ui.notice, "Opened")
 
     def test_ui_models_match_service_facts_and_keep_record_editing(self):
         ui = renorm_manager_ui.ManagerUI(self.app)
