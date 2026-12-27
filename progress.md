@@ -2,16 +2,25 @@
 
 ## 当前交接
 
-2026-12-27，分支 `refactor/nvim-environment` 已完成第 1 阶段（`112de76`）、第 2 阶段（`cbbf6eb`）和第 3 阶段（`fa6a1bc`）。下一步按[计划](plan.md)第 4 阶段精简本体和 Manager，完善 Settings。先解决默认语言工具如何随推荐安装交付和已有个人配置如何继续使用，再删除 Manager 中普通语言的旧管理路径。
+2026-12-27，分支 `refactor/nvim-environment` 已完成第 1 阶段（`112de76`）、第 2 阶段（`cbbf6eb`）、第 3 阶段（`fa6a1bc`）和第 4 阶段（`4f07f0b`）。下一步按[计划](plan.md)第 5 阶段验证换机、直接升级、回滚和卸载。常用语言保留 Manager 路径，后续不再按旧方案删除。
 
 - Mac 自带的 Python 3.9.6 不满足要求。可在当前终端临时使用 `export PATH="$HOME/.local/share/uv/python/cpython-3.12-macos-aarch64-none/bin:$PATH"`，已验证 Python 3.12.16，无需安装。
-- 需要 Ubuntu 验证时可从 Mac 用 `ssh xx-ubuntu`，仓库在 `~/Projects/RenormTerm`。先核对 `git status -sb` 和 `git rev-parse --short HEAD`。Ubuntu 工作树仍为 `8d7735c`，第 2、3 阶段使用临时源码副本。SSH 会话没有 Node.js 时可临时把已有的 `~/.nvm/versions/node/v24.21.0/bin` 放入 PATH。使用已装的 Private Neovim 0.13.0。不要改全局环境。
+- 需要 Ubuntu 验证时可从 Mac 用 `ssh xx-ubuntu`，仓库在 `~/Projects/RenormTerm`。先核对 `git status -sb` 和 `git rev-parse --short HEAD`。Ubuntu 工作树仍为 `8d7735c`，第 2 至 4 阶段使用临时源码副本。首次安装测试需要可解析的 Git HEAD，可在独立临时副本中初始化并提交测试快照。SSH 会话没有 Node.js 时可临时把已有的 `~/.nvm/versions/node/v24.21.0/bin` 放入 PATH。使用已装的 Private Neovim 0.13.0。不要改全局环境。
+
+## 第 4 阶段结果
+
+- Manager 保留四页。Features 继续管理常用语言组件，Packages 继续选择和验证 Private 或 Shared。普通 Private 语言工具首次安装按 Mason 当前清单选版本，记录实际版本、收据及文件。修复按记录恢复，正常启动不更新。Tinymist 仍固定，本体不修改 Shared 软件。个人 tools.lua 可省略版本，也可要求具体版本。没有新增全局更新按钮。
+- Maintenance 增加 Restore personal extensions。用户选择个人插件或语言工具后进入独立 Neovim，读取可信个人配置，跳过项目 .lazy.lua，复用原有审阅命令。安装完成用 `:qa` 返回。没有个人仓库的用户按模板初始化。已有仓库不会自动添加新文件或改键位。
+- Settings 第四页 Workspace 可选 Ctrl+r、Ctrl+g、Ctrl+b、F8，默认 Ctrl+r。每个连接只绑定所选键，单次 F8 覆盖不写回。Space 与全局前缀菜单共用提示延迟，重启工作区生效。Editor 增加文件树跟随、隐藏文件和 Git 忽略项偏好，下次打开树时读取。修复了重新打开时旧选中项盖过当前文件的问题。新模板的上下键在普通和插入模式按显示行移动，计数及 j/k 保持原生。
+- Mac 基线 223 项。最终 Mac Shared Neovim 与 Ubuntu Private Neovim 各通过 296 项，覆盖 settings、project-unit、manager、configuration、execution-plan、editor-extensions、private-records、private-maintenance、first-install、upgrade。期间更新了旧版本号和菜单行顺序的测试数据，Ubuntu 临时副本补齐 Git 提交后首次安装测试通过。版本选择使用本地测试源及离线模拟，未下载各平台最新语言包。
+- Mac 隔离 Zellij 实测四种前缀、Esc、双击透传、未选按键释放、Bash 历史、Neovim 重做和插入寄存器、TermPDF 文字模式下调出菜单及分离、切换前缀重连、重连维持 250 ms、重启后 0 ms 和快速连按。模拟终端不响应颜色查询，测试使用 NVIM_NOTTYFAST，PDF 图像模式未验。一次模拟终端退出超时，已按测试路径核实并清理进程。最终无测试会话和临时文件保留。
+- 本地发布包 build --local 和 verify 通过，确认不包含计划和进度文件。未改 WASM，未部署或发布。双客户端、完整图形预览、Manager 恢复入口到真实下载的全流程及双平台主机验收仍待后续验证。
 
 ## 第 3 阶段结果
 
 - 首次创建个人目录时同时提供 `init.lua`、`plugins.lua`、`lazy-lock.json`、`tools.lua`。已有目录一律不补写，包括只有第 2 阶段入口的开发配置。需要时可自行从 `config/nvim/starter/` 选取后三个文件。下载在 XDG 数据目录下的 `renormterm/editor/{lazy,mason}`。详见[使用说明](docs/installation.md#plugins-and-language-tools)。
 - 配对、补全、Git 行提示、Conform 和 nvim-lint 进入个人模板。安装器在没有个人目录时预备锁定副本，初次启动离线复制，之后本体清理可回收原副本。核心改用原生运行路径，交互 Lazy 看不到这些插件。个人插件、导入模块、依赖和可信项目声明在加载前检查冲突。一个冲突会停用本批插件，工作区和个人文件保留。恢复命令仅处理已声明且锁定的插件，失败保留原锁。直接使用 Lazy 更新会改个人锁。
-- 普通语言服务从个人清单启动。默认的 `managed = true` 条目仍使用 Manager 已启用和验证的绑定，不随个人仓库迁移。个人版本条目使用独立 Mason，按声明检查前置程序、版本、收据和可执行文件链接。直接用 Mason 安装不自动加入清单。恢复须在编辑器里分别确认 `:EditorRestorePlugins` 和 `:EditorRestoreTools`。第 4 阶段再接 Manager。个人 Lua 仍需信任，不提供任意发行版兼容或恶意代码隔离。
+- 普通语言服务从个人清单启动。默认的 `managed = true` 条目仍使用 Manager 已启用和验证的绑定，不随个人仓库迁移。个人版本条目使用独立 Mason，按声明检查前置程序、版本、收据和可执行文件链接。直接用 Mason 安装不自动加入清单。恢复须在编辑器里分别确认 `:EditorRestorePlugins` 和 `:EditorRestoreTools`。第 4 阶段已接入 Manager。个人 Lua 仍需信任，不提供任意发行版兼容或恶意代码隔离。
 - 移除了主动读取外部工具设置的桥接，原生项目配置保留。Tinymist 继续由本体提供，关闭编辑支持时预览仍使用验证过的命令。新终端使用选中的 Python 环境。快捷键前缀、文件树和 Settings 偏好未改。
 - Mac Shared、Ubuntu Private 均通过 `tests/user-config.sh`、`tests/editor-extensions.py` 6 组、`tests/markdownlint-config.sh`、`features-config.lua`、`preview-unit.lua`、`preview-live-paths.lua`、`sync-unit.lua`、`tinymist-lifecycle.lua` 和 `tests/tinymist-sync.py` 7 项。更新了已过期的配置测试，旧工具桥接和命令测试由现行执行计划及真实编辑器接入测试替代。Mac 通过 14 项 private-maintenance 和本地包 build、verify，Ubuntu 单跑新增的清理用例。Mac 首轮维护超时，Taplo 单独在沙箱内也崩溃，沙箱外隔离复测通过。Ubuntu 补入现有 Node.js 路径，终端测试改为等子进程退出再读取结果，两端均通过。
 - 真实 Lazy 和 Mason 使用本地测试源，实际格式化使用 StyLua、Taplo、markdownlint-cli2。清单外的语言服务使用能实际连接缓冲区的测试程序，平台不支持与离线失败用受控样例验证。预览和双向跳转验证覆盖模拟窗格、坐标、客户端和本地通信，未做完整图形界面验收。未在线下载全套工具、安装到日常环境、实测跨版本升级或发布。两端临时副本和本地制品已清理。
@@ -69,8 +78,8 @@ Mac 方向键、模拟预览启动与恢复、真实 Neovim 终端鼠标测试�
 | --- | --- | --- |
 | 1 基线与隔离 | 基线与样例完成 | 产品接入时复验冲突、核心写入及跨平台行为 |
 | 2 个人配置 | 已完成 | 后续移交插件时复验模板、修改及错误恢复 |
-| 3 插件和语言工具 | 未开始 | 私有增删、实际启用、恢复与冲突处理 |
-| 4 Manager 精简与 Settings | 未开始 | 删除范围、维护行为、文件树偏好、前缀与提示延迟 |
+| 3 插件和语言工具 | 已完成 | 换机恢复、升级冲突和实际下载 |
+| 4 Manager 与 Settings | 已完成 | 跨版本保留偏好、双客户端及图形预览 |
 | 5 升级与卸载 | 未开始 | 跨版本模拟、回滚、清理和保留清单 |
 | 6 收尾 | 未开始 | 文档、制品、双平台验收及遗留问题 |
 
