@@ -2,12 +2,25 @@
 
 ## 当前交接
 
-2026-12-27，分支 `refactor/nvim-environment` 已完成第 1 阶段（`112de76`）、第 2 阶段（`cbbf6eb`）、第 3 阶段（`fa6a1bc`）、第 4 阶段（`4f07f0b`）和第 5 阶段（`3dffb5c`）。第 6、7 阶段尚未开始。
+2026-12-27，分支 `refactor/nvim-environment` 已完成第 1 阶段（`112de76`）、第 2 阶段（`cbbf6eb`）、第 3 阶段（`fa6a1bc`）、第 4 阶段（`4f07f0b`）、第 5 阶段（`3dffb5c`）和第 6 阶段（`7aada6b`）。另有独立的 `rb` 修复（`bf1dbba`）。第 7 阶段尚未开始。
 
-**下一步**按[计划](plan.md)第 6 阶段先修复个人模板创建中断后不能重试、明确停用的插件及其依赖仍可能触发核心重名冲突的问题。然后用干净环境验证个人配置修复与换机恢复。Features 目前保留，入口调整和 LSP 即时启停仍待评估。完整工作区验收放在第 7 阶段。
+**下一步**按[计划](plan.md)第 7 阶段补齐自动测试、内置帮助和多客户端前缀验证，完成双平台主机验收、顺序性能对比和发布包校验。尚未合并、部署或发布。
 
 - Mac 自带的 Python 3.9.6 不满足要求。可在当前终端临时使用 `export PATH="$HOME/.local/share/uv/python/cpython-3.12-macos-aarch64-none/bin:$PATH"`，已验证 Python 3.12.16，无需安装。
-- 需要 Ubuntu 验证时可从 Mac 用 `ssh xx-ubuntu`，仓库在 `~/Projects/RenormTerm`。先核对 `git status -sb` 和 `git rev-parse --short HEAD`。Ubuntu 工作树仍为 `8d7735c`，第 2 至 5 阶段使用临时源码副本。首次安装测试需要可解析的 Git HEAD，可在独立临时副本中初始化并提交测试快照。SSH 会话没有 Node.js 时可临时把已有的 `~/.nvm/versions/node/v24.21.0/bin` 放入 PATH。使用已装的 Private Neovim 0.13.0。不要改全局环境。
+- 需要 Ubuntu 验证时可从 Mac 用 `ssh xx-ubuntu`，仓库在 `~/Projects/RenormTerm`。先核对 `git status -sb` 和 `git rev-parse --short HEAD`。Ubuntu 工作树仍为 `8d7735c`，第 2 至 6 阶段使用临时源码副本。首次安装测试需要可解析的 Git HEAD，可在独立临时副本中初始化并提交测试快照。SSH 会话没有 Node.js 时可临时把已有的 `~/.nvm/versions/node/v24.21.0/bin` 放入 PATH。使用已装的 Private Neovim 0.13.0。不要改全局环境。
+
+## 第 6 阶段结果
+
+- 原先首次创建中断后可能只留下 `init.lua`，再次打开时误认为模板已完成。现先在同级临时目录准备好文件，再以系统提供的禁止覆盖操作放到目标位置。已存在的个人仓库（含空目录）、主动删除的文件和未保存修改都保留。突然断电或强杀可能留下临时目录，不影响重试，不自动删除未知内容。
+- 明确设为 `enabled = false` 或 `cond = false` 的声明不再因自身、导入或依赖与核心重名而拦下其他插件。实际冲突仍报告来源并停用个人插件组。动态条件和复杂合并保守处理。工作区外从 Personal configuration 可绕开个人启动脚本修复文件，工作区内复用已打开的配置。暂不增加诊断页面、按文件备份和新启动模式。
+- Manager → Maintenance → Restore personal extensions 分开审阅插件和个人语言工具。只加载所选类别需要的可信声明，插件代码仍可能执行。逐项记录恢复、已满足、缺少版本记录、由 Manager 管理、缺少前置条件和失败。可取消、重试，用 `:messages` 看详情，`:qa` 返回。保留 Features，区分默认开关、工具就绪与实际文件中运行的服务。暂不把语言开关移到 Settings 或即时启停服务。
+- Mac 与 Ubuntu 各通过 102 项针对性测试（`editor-extensions.py` 15、`manager.py` 37、`settings.py` 39、`upgrade-handoff.py` 11）。Manager 窄屏测试已按新列名检查。Ubuntu 默认克隆目录可能允许同组写入，验证了拒绝不安全目录，仅对自己信任的测试仓库设为 700 后重试成功。操作见[换机指南](docs/installation.md#moving-your-editor-to-another-machine)。
+- 换机测试仅携带四个个人文件。模拟 Manager 菜单选择，使用真实 Neovim、Lazy、Mason、本地 Git 和本机 HTTP 下载，先让一项返回 404，再重试。确认版本、编辑行为和本机 Settings 保留，实际 C 文件收到 clangd 的未声明标识符诊断。未访问公共插件市场，未进行完整交互式主机验收。
+
+### 同轮独立修复 rb
+
+- 复现 Tab 选中后右键 Move 把原目录当作目标而静默退出。现询问目标，单项支持文件夹或完整新路径，多项可输入目标文件夹或右键目标目录。受保护的根目录等不适用的菜单操作隐藏。Open as Project 使用右键点中的目录。顶部显示可点击的 `a New File` 和 `A New Folder`，随宽度调整快捷键提示。
+- 补齐侧栏测试缺失的执行计划，避免伪终端等待响应，修复 Mac 测试失败后读取线程阻塞清理。单独触发超时验证退出和临时目录清理。两平台各通过 `tests/browser-ui.py` 六组交互场景及 `tests/workspace-ui.lua` 的浏览器 q 分支。覆盖多选、右键移动、取消替换、重命名、点击新建、窗口缩放和按目录打开项目。两平台本地发布包均已构建并校验。
 
 ## 第 5 阶段结果
 
