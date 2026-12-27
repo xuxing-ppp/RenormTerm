@@ -75,10 +75,12 @@ end
 function M.sync(reconcile)
   local plugins = reconcile and unavailable_plugins() or nil
   if not plugins or #plugins > 0 then
-    require("lazy").install({ wait = true, show = false, lockfile = true })
+    -- Install rewrites Lazy's scratch lock with the old checkouts. Both
+    -- operations must use the release commits already set on the specs.
+    require("lazy").install({ wait = true, show = false })
     if plugins then plugins = unavailable_plugins() end
     if not plugins or #plugins > 0 then
-      require("lazy").restore({ wait = true, show = false, plugins = plugins })
+      require("lazy").update({ wait = true, show = false, plugins = plugins })
     end
   end
   check_plugins()

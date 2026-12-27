@@ -158,6 +158,38 @@ class Editor(unittest.TestCase):
         (self.data / "mason").symlink_to(RUNTIME / "mason")
         self.nvim('assert(vim.fn.exists(":Mason") == 0 and not vim.g.lazy_did_setup)')
 
+    def test_core_upgrade_uses_release_commit(self):
+        # Neither the installed revision nor the latest remote commit is the target.
+        remote = self.base / "demo"
+        self.run_cmd("git", "init", "-qb", "main", remote)
+        for version in (1, 2, 3):
+            self.run_cmd("git", "-C", remote, "-c", "user.name=test", "-c", "user.email=test@example.org",
+                         "commit", "--allow-empty", "-qm", str(version))
+        target = self.run_cmd("git", "-C", remote, "rev-parse", "HEAD~1")
+        self.run_cmd("git", "clone", "-q", remote.as_uri(), "lazy/demo")
+        self.run_cmd("git", "-C", "lazy/demo", "checkout", "-q", "--detach", "HEAD~2")
+        self.env.update(RELEASE_COMMIT=target, DEMO_URL=remote.as_uri(), RENORM_MASON_TARGETS="{}")
+        (self.base / "upgrade.lua").write_text(r"""
+          vim.o.loadplugins = true
+          vim.opt.rtp:prepend(vim.env.RENORM_DATA .. "/lazy/lazy.nvim")
+          vim.opt.rtp:prepend(vim.env.RENORM_ROOT .. "/config/nvim")
+          vim.env.RENORM_DATA = vim.uv.cwd()
+          local pin = { branch = "main", commit = vim.env.RELEASE_COMMIT }
+          package.loaded["renorm.plugins"] = { lock = { demo = pin } }
+          local function task() return { wait = function() return true end } end
+          package.loaded["nvim-treesitter"] = { install = task, update = task }
+          require("lazy").setup({
+            root = vim.uv.cwd() .. "/lazy", lockfile = vim.uv.cwd() .. "/scratch.json",
+            spec = { { url = vim.env.DEMO_URL, name = "demo", branch = pin.branch, commit = pin.commit } },
+            install = { missing = false }, change_detection = { enabled = false },
+          })
+          require("renorm.bootstrap").sync(true)
+        """)
+        self.run_cmd("nvim", "--headless", "-i", "NONE", "-n", "-u", "NONE", "-c",
+                     r"""lua local ok,e=pcall(dofile,"upgrade.lua"); if not ok then
+                     io.stderr:write(e,"\n"); vim.cmd.cquit() end""", "-c", "qa!")
+        self.assertEqual(self.run_cmd("git", "-C", "lazy/demo", "rev-parse", "HEAD"), target)
+
     def test_completion_menu(self):
         # Run in the event loop so lazy loading, rendering and keymaps all run.
         (self.base / "words.txt").write_text("renormCompletionTest\n\n")
