@@ -46,8 +46,9 @@ Usage: install.sh [--version VERSION | --archive PATH] [--dry-run] [--upgrade]
                   [--interactive | --yes | --non-interactive] [installer options]
 
 Defaults to the latest stable GitHub Release. --archive requires a matching
-.tar.gz.sha256 file. Installer options include --preset, --dependency-mode, --dep,
---feature, --language, --component, --archives, --local and --pilot.
+.tar.gz.sha256 file. Only use trusted archives. Upgrade previews run verified
+target code. Installer options include --preset, --dep, --feature, --language,
+--component, --archives, --local and --pilot.
 HELP
             exit 0
             ;;
@@ -172,8 +173,8 @@ try:
                 output.write(content)
             path.chmod(mode)
 
-    # Existing managed deployments are switched by the currently active
-    # application, never by the unpacked target artifact. Verify the recorded
+    # The active application verifies the handoff before the target plans
+    # and applies the switch. Verify the recorded
     # active installation in the same isolated state locations as renorm.
     def xdg(name, default):
         value = Path(os.environ.get("RENORM_ORIGINAL_" + name,
@@ -192,6 +193,7 @@ try:
             ("bin/renorm_managed.py", "INDEX_VERSION", "Project Index"),
             ("bin/renorm_config.py", "CONFIG_VERSION", "Configuration"),
             ("bin/renorm_deps.py", "DEPENDENCY_SCHEMA_VERSION", "Dependency metadata schema"),
+            ("bin/renorm_private.py", "SCHEMA_VERSION", "Private installation records"),
         )
         found = {}
         for relative, name, label in specs:
@@ -250,7 +252,7 @@ try:
         if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
                 or not os.access(launcher, os.X_OK)):
             raise ValueError("Managed application launcher is unavailable")
-        launch_args = ["_apply-upgrade", str(root), *forwarded]
+        launch_args = ["_apply-upgrade", str(root), identity, *forwarded]
     elif upgrade:
         raise ValueError("No managed RenormTerm deployment is available to upgrade")
     else:

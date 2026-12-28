@@ -1,16 +1,9 @@
 local source = debug.getinfo(1, "S").source:sub(2)
 local config = vim.fn.fnamemodify(source, ":p:h")
 vim.opt.rtp:prepend(config)
+local bootstrap = vim.env.RENORM_BOOTSTRAP
 vim.g.mapleader = " "
 vim.g.maplocalleader = "\\"
-vim.opt.number = true
-vim.opt.cursorline = true
-vim.opt.signcolumn = "yes"
-vim.opt.splitright = true
-vim.opt.splitbelow = true
-vim.opt.mouse = "a"
-vim.opt.timeoutlen = 350
-vim.opt.whichwrap:append({ "<", ">", "[", "]" })
 vim.opt.backupdir:remove(".")
 
 require("renorm.clipboard").setup()
@@ -37,24 +30,25 @@ if vim.env.RENORM_BROWSE_RESULT then
 end
 
 vim.opt.rtp:prepend(data .. "/lazy/lazy.nvim")
-require("lazy").setup({
-  spec = require("renorm.plugins"),
-  root = data .. "/lazy",
-  lockfile = vim.env.RENORM_PLUGIN_LOCK or (config .. "/lazy-lock.json"),
+local core = require("renorm.plugins")
+local options = {
+  local_spec = false,
+  pkg = { enabled = false },
   install = { missing = false },
   checker = { enabled = false },
   change_detection = { enabled = false },
   rocks = { enabled = false },
   performance = { rtp = { reset = false } },
-})
-if vim.env.RENORM_BOOTSTRAP ~= "1" then
-  local overrides = vim.fn.fnamemodify(vim.fn.stdpath("config"), ":h") .. "/local.lua"
-  if vim.fn.filereadable(overrides) == 1 then
-    local settings = require("renorm.settings")
-    settings.begin_override()
-    local ok, failure = pcall(dofile, overrides)
-    settings.end_override()
-    if not ok then error(failure, 0) end
-  end
-  require("renorm.editor").setup()
+}
+if bootstrap == "1" then
+  options.spec = core.install()
+  options.root = data .. "/lazy"
+  options.lockfile = vim.env.RENORM_PLUGIN_LOCK or (config .. "/lazy-lock.json")
+  require("lazy").setup(options)
+  return
 end
+
+core.start()
+if not bootstrap then require("renorm.personal").setup(options, core.lock) end
+require("renorm.editor").setup()
+if not bootstrap then require("renorm.personal").load() end

@@ -3,47 +3,67 @@
 [Back to README](../README.md)
 
 Run commands from the checkout. Use Python 3.11+ with `tarfile` extraction
-filters. [CI](../.github/workflows/platform.yml) runs the dependency, project
-unit and platform contract tests on Ubuntu x86-64 and Apple Silicon macOS.
+filters. [CI](../.github/workflows/platform.yml) runs the configuration-v3,
+private-records, project unit, platform contract, Settings, Manager and
+execution plan tests on Ubuntu x86-64 and Apple Silicon macOS.
 Python 3.12 is the recommended development interpreter.
 
 ```bash
+python3 -B tests/activity.py
+python3 -B tests/clean.py
 python3 -B tests/configuration.py
-python3 -B tests/dependencies.py
+python3 -B tests/configuration-v3.py
+python3 -B tests/execution-plan.py
+python3 -B tests/first-install.py
+python3 -B tests/upgrade.py
+python3 -B tests/upgrade-handoff.py
 python3 -B tests/distribution.py
-python3 -B tests/maintenance.py
 python3 -B tests/manager.py
+python3 -B tests/private-records.py
+python3 -B tests/private-maintenance.py
 python3 -B tests/python-runtime.py
 python3 -B tests/project-unit.py
 python3 -B tests/platform-contract.py
 python3 -B tests/settings.py
-python3 -B tests/validation.py
+python3 -B tests/startup-lock.py
+python3 -B tests/unicode-display.py
 ```
 
 `tests/settings.py` covers the preference store, migration, preview catalog and
-the Settings UI/PTY smoke test.
+the Settings UI/PTY smoke test. `bash tests/user-config.sh` requires the
+installed editor runtime and checks personal template creation, file and link
+preservation, native Lua and filetype settings, pairing, unsaved buffers,
+configuration errors, and maintenance and browser isolation.
+`python3 -B tests/editor-extensions.py` uses local Git and Mason fixtures to
+check isolated updates, restoration, conflicts, LSP attachment and terminal
+activation. Put StyLua on PATH for the real formatting check.
+`bash tests/markdownlint-config.sh` requires the editor runtime, Node.js
+and markdownlint-cli2. It checks `--no-globs` diagnostic safety, workspace-root-only
+configuration, and manual formatting behavior.
 
-`tests/manager.py` includes a PTY smoke test for the curses entry, page
-switching and terminal resize. The launcher requires Python 3.11+ with
-`tarfile` extraction filters, so run it with the same interpreter used for the
-other tests. Run it once with `umask 022` and once with `umask 077` when
-changing installed paths or file permissions. `tests/manager-zellij.py` starts
-an isolated real Zellij session, reuses the established Private or Shared
-Zellij target through a temporary runtime path, and checks Manager creation,
-duplicate focus, rendering and focus restoration. It also checks the Settings
-pane. It is optional because it requires an installed Zellij:
+`tests/manager.py` covers the standalone Manager services, derived Overview and
+Provider-review warnings, concurrent Managers, shared package/Clean review and
+result flows, stale extra-installation confirmation, removed workspace-pane
+surface and a real PTY no-Core/explicit-Python-fallback curses launch;
+`tests/upgrade.py` also covers Manager archive verification, upgrade review
+drift rejection and application through the shared transaction. The launcher
+checks Python 3.11+ and critical runtime capabilities including curses,
+`ctypes`, `fcntl`, archive/hash and `tarfile` extraction filters, so run it with
+the same interpreter used for the other tests. `bin/renorm` is the thin
+old-syntax entry; it resolves and re-executes a compatible interpreter before
+loading `bin/renorm_app.py` and the rest of the application. Development tests
+and `scripts/package_release.py` validate shipped Python sources against the
+minimum supported grammar. Run it once with `umask 022` and once with `umask
+077` when changing installed paths or file permissions.
 
-```bash
-python3 -B tests/manager-zellij.py
-```
-
-The platform workflow installs the native runtime dependency on each host:
-`libutf8proc3` on Ubuntu and the `utf8proc` Homebrew formula on macOS. The
-macOS host test, `tests/project-darwin.py`, also needs `pdftotext` from Poppler
-to check PDF preview content. `tests/project-host.py` uses the same helper for
-its preview checks. `pdftotext` is a test-only dependency for those PDF content
-assertions; it is not required to run RenormTerm. `bash tests/workspace-ui.sh`
-requires the installed editor runtime.
+Unicode grapheme segmentation and display widths are provided by the pure-Python
+libraries vendored under `bin/vendor/`; their source, data and licenses ship with
+the application, so no system display library is installed for development or
+CI. The macOS host test, `tests/project-darwin.py`, also needs `pdftotext` from
+Poppler to check PDF preview content. `tests/project-host.py` uses the same
+helper for its preview checks. `pdftotext` is a test-only dependency for those
+PDF content assertions; it is not required to run RenormTerm. `bash
+tests/workspace-ui.sh` requires the installed editor runtime.
 
 ## Local deployment workflow
 
@@ -74,9 +94,15 @@ application files reuses the private runtime; changed runtime inputs, including
 added or removed dependency declarations, use the normal staged runtime
 transition with Application Upgrade dependency reconciliation. Managed upgrades
 forward `--dry-run`, `--yes`, `--non-interactive`, `--interactive` and
-`--archives`; `--non-interactive` maps to `--yes`, and valid `--dependency-mode`
-or `--pilot` are accepted as no-ops because configuration, dependency policy and
-shell integration are preserved. Provisioning options such as `--preset`,
+`--archives`; `--non-interactive` maps to `--yes`, and `--pilot` is accepted as
+a no-op because configuration, dependency policy and shell integration are
+preserved. Upgrade itself plans every recorded Private
+installation against the target Catalog, initializes only missing Providers,
+prepares added or broken Private Core as additional installations, leaves new
+Optional dependencies uninstalled, removes Catalog-deleted Private dedicated
+directories with their records and obsolete Providers, and commits runtime,
+configuration, records, links and manifest through the shared durable
+installation transaction. Provisioning options such as `--preset`,
 `--dep`, `--feature`, `--language` and `--component` apply only to first
 installation and checkout migration. Do not pass `--archive`, `--version` or
 `--upgrade`; the wrapper selects those.
@@ -85,22 +111,50 @@ Editing the checkout does not change the managed application. Only a deploy
 does. New distributed files must be tracked and listed in
 [`scripts/release-files.txt`](../scripts/release-files.txt); untracked files are
 not included. Documentation, drafts and presentation assets are repository-only
-and are not packaged in release archives. A managed Application Upgrade is
-performed by the active application's compatibility and transaction lifecycle
-using the target artifact's dependency inputs, rather than by the target
-artifact's code. The switch preserves existing shell hook ownership and startup
-files; run `renorm manage install` from the new active version once to refresh
+and are not packaged in release archives. For applications with the v1 upgrade entry, the active application verifies
+the target and delegates planning, application and recovery to its upgrade
+entry. Older launchers still run their own preparation code. A successful
+preview alone cannot establish that an older launcher supplies every argument
+required by the target. Rehearse a transition from an older development build
+in an isolated copy. See the [upgrade guidance](installation.md) for unsupported
+released versions. The switch preserves existing shell hook ownership and
+startup files. Run `renorm manage install` from the new active version once to refresh
 a legacy Bash hook and add Zsh integration. Each successful switch removes the
 replaced unused managed version when it can be verified; incomplete
 transactions retain the versions needed for automatic rollback and recovery.
 To switch back, deploy the desired checkout revision again or use
 `renorm manage upgrade --archive`. Checkout migration applies only to
-compatible current-format data; it does not migrate v0.1.0 legacy formats.
+compatible current-format data. Older v0.1.0 and v0.2.x installations require
+[reinstallation](installation.md#upgrading-from-earlier-releases).
+
+### Keeping upgrades from 0.3.0 working
+
+The installed launcher must be able to download, unpack and verify the
+candidate **before** any fix in that candidate can run. Keep the archive
+layout, checksum sidecar, artifact schema 1 and the five format declarations
+checked by `tests/distribution.py` readable by 0.3.0. Keep a compatible
+`bin/renorm_upgrade_v1.py` even if a later release adds a new entry point.
+The installed Python invokes it with `-IB` and a single JSON argument.
+
+| v1 request | Target responsibility |
+| --- | --- |
+| All modes | Read `mode`, `active`, `target`, `archives`, `yes`, `dry_run` and `expect`. Both identities are artifact IDs. |
+| `cli` | Show the plan. Respect dry runs, confirmation and the process exit status. |
+| `review` | Return JSON only on stdout with `kind="upgrade"`, `lines` (style and text pairs), `blockers` and a plan `digest`. |
+| `apply` | Recheck the plan under the maintenance lock against `expect`. Return 12 for a changed plan, 0 for success and a different nonzero status on failure. |
+
+Keep new installer arguments, dependency decisions and recovery logic on the
+target side. Run `python3 -B tests/upgrade-handoff.py` with a supported Neovim
+on both platforms before release. Its fixed 0.3.0 request exercises the target
+independently of the current caller. For changes to the launcher or package
+format, also rehearse a switch from an isolated copy of the last release.
+If a future format is incompatible, plan the transition while the old
+launcher can still accept an intermediate release. Never bypass the checks.
 
 ## Release validation
 
 The [Release workflow](../.github/workflows/release.yml) builds official
-artifacts from a `vVERSION` tag. It runs the distribution, dependency, project
+artifacts from a `vVERSION` tag. It runs the distribution, upgrade, dependency, project
 unit and platform contract tests, builds with the official packager, verifies
 the archive and SHA-256 sidecar, and compares the Ubuntu and macOS artifact
 identities before publishing the Ubuntu build. The asset names are
@@ -110,6 +164,12 @@ Run the same workflow manually with `publish` disabled to validate changes
 without creating a tag or Release. Publishing requires a tag whose commit is
 the built revision and an existing tag name that does not already have a
 Release. The workflow does not overwrite an existing release.
+
+Write the GitHub release body in `docs/releases/vVERSION.md` before tagging.
+Both platform builds include it in the workflow artifacts and the publish
+job compares the copies before using the Ubuntu copy as the release body.
+For a version without a notes file, the workflow links to its installation
+guide. The downloadable application archive and checksum stay separate.
 
 ## Feature Extension Guide
 
@@ -148,10 +208,10 @@ Release. The workflow does not overwrite an existing release.
    `executable`, plus `version_executable`, the Neovim `lsp` name and
    `runtime` tool IDs where needed. Pin a new optional package as
    `NAME@VERSION` in [mason-optional.txt](../deps/mason-optional.txt).
-   `mason-selected.txt` in the runtime records the active Private Mason
-   selection; during bootstrap, a missing selection falls back to the pinned
-   packages in [mason.txt](../deps/mason.txt). Mason is a
-   Private install backend; a Shared Mason tool is discovered from a compatible
+   Private Mason intent lives only in the Private installation records
+   (`private-installations.json`); an operation passes the explicit package
+   names it plans to prepare to the editor bootstrap. There is no separate
+   selection file. Mason is a Private install backend; a Shared Mason tool is discovered from a compatible
    external executable in PATH, with no automatic switch to Private. The
    catalog adds Mason `runtime` links for language roles and packages. For a
    Feature that needs those runtime tools, also list them in its `tools`.
@@ -180,43 +240,48 @@ support for a role. The external clangd probe in `renorm_deps.py` is an
 example of executable-specific validation.
 
 - Let Catalog compute required tools, `renorm_deps.Dependencies.resolve`
-  resolve the configured provider, and `renorm_maintenance.inventory()` provide
-  the package view. Manager stages changes through
-  [renorm_manager.py](../bin/renorm_manager.py) and uses the existing
-  [Installer](../bin/renorm) and
-  [Maintenance](../bin/renorm_maintenance.py) plans.
-- Keep feature/component activation independent of package provisioning and
-  removal. Turning a feature off or installing/removing a package does not
-  implicitly change provider preferences or activation; installed files remain
-  until a reviewed removal. Ownership is established by installation records
-  and verified identities, including Mason receipts. Shared installations are
-  discovered and validated but never installed, updated or removed by
-  RenormTerm.
-- Route writes through Review / Apply and the maintenance lock. Rebuild
-  the reviewed plan and recheck the configuration under the lock. Use the
-  runtime staging and removal transactions for rollback and recovery.
-  Reject Manager removals with a staged configuration before planning. A
-  whole-package removal leaves feature and component activation unchanged.
-  A copy removal rechecks active use, ownership and the reviewed replacement
-  after staging.
-  Leave ambiguous transaction evidence for Diagnostics. See
+  resolve the configured provider, and `renorm_private.health()` provide the
+  Private installation fact. Manager stages complete configuration drafts
+  through [renorm_manager.py](../bin/renorm_manager.py) and reads the shared
+  [Installer](../bin/renorm_install.py) and
+  [Maintenance](../bin/renorm_maintenance.py) plans without re-deriving facts.
+- Keep Feature, component, Provider and installation edits independent.
+  Turning a feature off or installing/removing a package does not implicitly
+  change Provider preferences or Feature configuration; installed files remain
+  until a reviewed removal. Ownership is the Private dedicated installation
+  directory boundary, recorded in `private-installations.json`. Shared
+  installations are observed and validated but never installed, updated or
+  removed by RenormTerm.
+- Route writes through Review / Apply and the maintenance lock. Rebuild the
+  reviewed plan and recheck configuration snapshots, plan fingerprints,
+  records and activity under the lock. Use the shared durable installation
+  transaction for rollback and recovery; it owns Install, Repair, Uninstall,
+  Upgrade and first installation. Leave ambiguous transaction evidence for
+  Diagnostics. See
   [maintenance architecture](architecture.md#manager-and-dependency-management).
 
 ### Minimum regression coverage
 
-- In [configuration tests](../tests/configuration.py), cover the enabled
-  and disabled tool closure, preset membership and any platform split or
-  default behavior. Exercise the real editor gate in
+- In [configuration tests](../tests/configuration.py) and
+  [configuration-v3 tests](../tests/configuration-v3.py), cover the enabled
+  and disabled tool closure, preset membership, complete explicit Providers,
+  strict read-only rejection and any platform split or default behavior.
+  Exercise the real editor gate in
   [workspace-ui.sh](../tests/workspace-ui.sh) for Lua changes.
-- If adding a tool, cover the supported provider, an incompatible or missing
-  candidate, strict configured-provider resolution and any new probe in
-  [dependency tests](../tests/dependencies.py) and
-  [validation tests](../tests/validation.py).
-- For a changed lifecycle path, cover explicit Shared handling, installation
-  and activation, removal ownership, stale Review / Apply and failure recovery
-  as applicable in [maintenance](../tests/maintenance.py) and
-  [Manager](../tests/manager.py) tests. Reuse the existing fixtures and dry-run
-  plan assertions.
+- If adding a tool, cover the supported configured Provider, an incompatible or
+  missing candidate, strict configured-provider resolution, Independent
+  Private health records and any new probe in
+  [private-records](../tests/private-records.py),
+  [configuration-v3](../tests/configuration-v3.py) and
+  [execution-plan](../tests/execution-plan.py) tests.
+- For a changed lifecycle path, cover explicit Shared handling, first
+  installation, private package operations, upgrade, clean, stale Review /
+  Apply, failure recovery and Manager interactions in
+  [first-install](../tests/first-install.py),
+  [private-maintenance](../tests/private-maintenance.py),
+  [upgrade](../tests/upgrade.py), [clean](../tests/clean.py) and
+  [Manager](../tests/manager.py) tests. Reuse the existing fixtures and
+  dry-run plan assertions.
 
 ## Update the shortcut reference
 
@@ -359,21 +424,23 @@ systemd user session and run the regression from the candidate checkout.
     # sockets and runtime files through RENORM_ORIGINAL_XDG_RUNTIME_DIR.
     export RENORM_ORIGINAL_XDG_RUNTIME_DIR="$tmp/run"
     export RENORM_DATA="$XDG_DATA_HOME/renormterm/runtime"
-    python3 -B tests/dependencies.py
+    # Headless UI probes use the copied Neovim and formatters when installed.
+    export PATH="$RENORM_DATA/tools/nvim/nvim-linux-x86_64/bin:$RENORM_DATA/mason/bin:$PATH"
+    python3 -B tests/execution-plan.py
     python3 -B tests/project-unit.py
     python3 -B tests/platform-contract.py
     bash tests/workspace-ui.sh
-    # project-host reuses the installed overrides and ownership records without
+    # project-host reuses the installed providers and ownership records without
     # redirecting the other isolated tests to the user's real XDG directories.
     RENORM_ORIGINAL_XDG_CONFIG_HOME="$original_config" \
+    RENORM_TEST_SOURCE_RUNTIME="$runtime" \
     RENORM_ORIGINAL_XDG_STATE_HOME="$original_state" \
         python3 -B tests/project-host.py
 )
 ```
 
 If a shared preview tool launcher refers to `$HOME`, give the temporary
-home its own copy of that tool. The archive upgrade fixture uses the
-`ee0c33a` baseline from Git history.
+home its own copy of that tool. Keep the original Shared tools on PATH for the host regression.
 
 Do not run from a second worktree. Run the tests from the candidate checkout;
 the harness derives project and session identities from its own temporary

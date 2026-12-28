@@ -10,7 +10,7 @@ local function receipt(name)
 end
 
 local function unavailable_plugins()
-  local lock = vim.json.decode(table.concat(vim.fn.readfile(vim.env.RENORM_CONFIG .. "/lazy-lock.json"), "\n"))
+  local lock = require("renorm.plugins").lock
   local names = {}
   for name, spec in pairs(lock) do
     local result = vim.system({ "git", "-C", vim.env.RENORM_DATA .. "/lazy/" .. name, "rev-parse", "HEAD" },
@@ -29,44 +29,8 @@ local function check_plugins()
   assert(#names == 0, "Locked plugins not available: " .. table.concat(names, ", "))
 end
 
-local function pinned_tools()
-  local pinned = {}
-  for _, file in ipairs({ "deps/mason.txt", "deps/mason-optional.txt" }) do
-    local path = vim.env.RENORM_ROOT .. "/" .. file
-    if vim.fn.filereadable(path) == 1 then
-      for _, item in ipairs(vim.fn.readfile(path)) do
-        local name, version = item:match("^(.+)@([^@]+)$")
-        if name then pinned[name] = version end
-      end
-    end
-  end
-  return pinned
-end
-
-local function wanted_tools()
-  local selected = vim.env.RENORM_DATA .. "/mason-selected.txt"
-  if vim.fn.filereadable(selected) == 1 then
-    local names = {}
-    for _, name in ipairs(vim.fn.readfile(selected)) do
-      if name ~= "" then names[name] = true end
-    end
-    return names
-  end
-  local names = {}
-  for _, item in ipairs(vim.fn.readfile(vim.env.RENORM_ROOT .. "/deps/mason.txt")) do
-    local name = item:match("^(.+)@([^@]+)$")
-    if name then names[name] = true end
-  end
-  return names
-end
-
-function M.sync_mason(names)
-  local selected = wanted_tools()
-  if names then
-    selected = {}
-    for _, name in ipairs(names) do selected[name] = true end
-  end
-  local update_only = vim.env.RENORM_MASON_UPDATE_ONLY == "1"
+function M.sync_mason()
+  local selected = vim.json.decode(assert(vim.env.RENORM_MASON_TARGETS))
   if next(selected) then
     local manager = require("mason")
     local darwin = vim.uv.os_uname().sysname == "Darwin"
@@ -74,16 +38,11 @@ function M.sync_mason(names)
       max_concurrent_installers = darwin and 8 or 4 })
     local registry = require("mason-registry")
     local wanted, pending, errors = {}, 0, {}
-    local pinned = pinned_tools()
-    for name in pairs(selected) do
-      local version = pinned[name]
-      if names then assert(version, "No Mason pin for " .. name) end
-      if version then
-        local existing = receipt(name)
-        local source = existing and (existing.source or existing.primary_source)
-        if (existing or not update_only) and (not source or not vim.endswith(source.id, "@" .. version)) then
-          wanted[name] = version
-        end
+    for name, version in pairs(selected) do
+      local existing = receipt(name)
+      local source = existing and (existing.source or existing.primary_source)
+      if not source or not vim.endswith(source.id, "@" .. version) then
+        wanted[name] = version
       end
     end
     if next(wanted) then
@@ -94,7 +53,7 @@ function M.sync_mason(names)
       for name, version in pairs(wanted) do
         pending = pending + 1
         remaining[name] = true
-        registry.get_package(name):install({ version = version }, function(success, failure)
+        registry.get_package(name):install(version == "latest" and {} or { version = version }, function(success, failure)
           if not success then
             errors[#errors + 1] = name .. ": " .. tostring(failure)
           end
@@ -116,15 +75,19 @@ end
 function M.sync(reconcile)
   local plugins = reconcile and unavailable_plugins() or nil
   if not plugins or #plugins > 0 then
-    require("lazy").install({ wait = true, show = false, lockfile = true })
+    -- Install rewrites Lazy's scratch lock with the old checkouts. Both
+    -- operations must use the release commits already set on the specs.
+    require("lazy").install({ wait = true, show = false })
     if plugins then plugins = unavailable_plugins() end
     if not plugins or #plugins > 0 then
-      require("lazy").restore({ wait = true, show = false, plugins = plugins })
+      require("lazy").update({ wait = true, show = false, plugins = plugins })
     end
   end
   check_plugins()
   M.sync_mason()
-  require("nvim-treesitter").install(parsers):wait(300000)
+  local ts = require("nvim-treesitter")
+  assert(ts.install(parsers):wait(300000), "Failed to install Tree-sitter parsers")
+  assert(ts.update(parsers):wait(300000), "Failed to update Tree-sitter parsers")
 end
 
 function M.check()

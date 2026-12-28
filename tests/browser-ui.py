@@ -65,6 +65,7 @@ class Harness:
         self.env.update({
             "HOME": str(home),
             "TERM": "xterm-256color",
+            "NVIM_NOTTYFAST": "1",  # The test PTY cannot answer color queries.
             "XDG_CONFIG_HOME": str(self.base / "config"),
             "XDG_DATA_HOME": str(self.base / "data"),
             "XDG_STATE_HOME": str(self.base / "state"),
@@ -80,6 +81,9 @@ class Harness:
                 "version": 3, "tabs": [], "files": [], "tree": {"visible": True},
             }) + "\n")
             (state / "terminals.json").write_text("[]\n")
+            (state / "renormterm/execution-plan.json").write_text(json.dumps(dict(
+                schema=6, tools={}, commands={}, aliases={}, features={}, components={},
+                configured_features={}, configured_components={}, reasons={})))
             self.env.update({
                 "RENORM_WORKSPACE": "test",
                 "RENORM_WORKSPACE_STATE": str(state),
@@ -200,12 +204,7 @@ class Harness:
         return self.exit_code
 
     def cleanup(self):
-        if self.master is not None:
-            try:
-                os.close(self.master)
-            except OSError:
-                pass
-            self.master = None
+        # Closing a PTY while its drain thread blocks in read hangs on macOS.
         if self.pid is not None and self.exit_code is None:
             try:
                 os.kill(self.pid, signal.SIGKILL)
@@ -213,6 +212,11 @@ class Harness:
             except (ProcessLookupError, ChildProcessError):
                 pass
             self.exit_code = -9
+        if self.master is not None:
+            if hasattr(self, "reader"):
+                self.reader.join(timeout=2)
+            os.close(self.master)
+            self.master = None
         shutil.rmtree(self.base, ignore_errors=True)
 
 
@@ -275,6 +279,91 @@ def navigation_checks(harness, root):
     harness.send(ESCAPE)
     wait_dialog_closed(harness)
     assert_exists(Path(alpha))
+
+
+def context_checks(harness):
+    root = harness.project
+    alpha = root / "alpha.txt"
+    sub = root / "sub"
+
+    def choose(path, label):
+        harness.wait("item visible", lambda: harness.check(f'BUI_visible({json.dumps(str(path))})'))
+        harness.assert_call("BUI_right_click", str(path))
+        harness.wait("menu visible", lambda: harness.check('vim.bo.ft == "renorm_context_menu"'))
+        harness.assert_call("BUI_choose", label)
+
+    def answer(value):
+        harness.wait("input above file list", lambda: harness.check(
+            'vim.bo.ft == "snacks_input" and vim.fn.mode() == "i"'))
+        harness.assert_call("BUI_answer", value)
+
+    header = harness.string("BUI_header")
+    assert all(label in header for label in ("q cd", "o open project", "Esc cancel",
+               "a New File", "A New Folder", "m move", "r rename")), header
+    harness.resize(32, 22)
+    harness.wait("short toolbar", lambda: "A dir" in harness.string("BUI_header"))
+    assert "a file" in harness.string("BUI_header")
+    harness.resize(48, 24)
+    harness.wait("compact toolbar", lambda: "A folder" in harness.string("BUI_header"))
+    assert "a file" in harness.string("BUI_header")
+    harness.resize(120, 40)
+    harness.wait("full toolbar", lambda: "a New File" in harness.string("BUI_header"))
+
+    # A right-click on a selected source used to silently move it to itself.
+    select_path(harness, str(alpha))
+    harness.send(b"\t")
+    harness.wait("one selection", lambda: harness.string("BUI_selection_count") == "1")
+    choose(alpha, "Move")
+    answer("sub")
+    moved = sub / alpha.name
+    harness.wait("file moved into existing directory", moved.is_file)
+    assert not alpha.exists() and moved.read_text() == "alpha\n"
+    harness.wait("selection cleared", lambda: harness.string("BUI_selection_count") == "0")
+    choose(moved, "Move")
+    answer(str(root / "beta.q.txt"))
+    harness.wait("replace confirmation", lambda: harness.check("BUI_is_dialog()"))
+    harness.send("n")
+    wait_dialog_closed(harness)
+    assert moved.is_file() and (root / "beta.q.txt").read_text() == "beta\n"
+    choose(moved, "Rename")
+    answer("new name.txt")
+    renamed = sub / "new name.txt"
+    harness.wait("renamed", renamed.is_file)
+    choose(renamed, "Move")
+    answer(str(alpha))
+    harness.wait("moved back to full path", alpha.is_file)
+    assert not renamed.exists()
+    harness.assert_call("BUI_toolbar_click", "a New File")
+    answer("new.txt")
+    harness.wait("toolbar file", (root / "new.txt").is_file)
+    harness.assert_call("BUI_toolbar_click", "A New Folder")
+    answer("directory")
+    harness.wait("toolbar folder", (root / "directory").is_dir)
+    choose(sub, "New Folder")
+    answer("destination")
+    destination = sub / "destination"
+    harness.wait("menu folder", destination.is_dir)
+    choose(sub, "New File")
+    answer("one.txt")
+    first = sub / "one.txt"
+    harness.wait("menu file", first.is_file)
+    choose(sub, "Browse Here")
+    harness.wait("menu enters folder", lambda: harness.string("BUI_cwd") == str(sub))
+    select_path(harness, str(sub / "gamma.txt"))
+    harness.send(b"\t\t")
+    harness.wait("two selections", lambda: harness.string("BUI_selection_count") == "2")
+    choose(first, "Move")
+    answer(str(destination))
+    harness.wait("move confirmation", lambda: harness.check('BUI_is_dialog() and vim.bo.ft ~= "snacks_input"'))
+    harness.send("y")
+    harness.wait("both items moved", lambda: (destination / "one.txt").exists()
+                 and (destination / "gamma.txt").exists())
+    assert not first.exists() and not (sub / "gamma.txt").exists()
+    choose(destination, "Reset to Initial Root")
+    harness.wait("menu returns to root", lambda: harness.string("BUI_cwd") == str(root))
+    choose(sub, "Open as Project")
+    assert harness.wait_exit() == 0
+    assert harness.result.read_bytes() == b"open\0" + str(sub).encode() + b"\0"
 
 
 def interaction_checks(harness):
@@ -552,6 +641,7 @@ def run_scenario(name, checks, mode="shell"):
 
 
 if __name__ == "__main__":
+    run_scenario("context", context_checks)
     run_scenario("interaction", interaction_checks)
     run_scenario("open", open_checks)
     run_scenario("cancel", cancel_checks)

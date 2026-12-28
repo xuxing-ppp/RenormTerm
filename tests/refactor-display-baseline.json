@@ -1,0 +1,1136 @@
+{
+  "clip_wrap": {
+    "chinese": {
+      "10": {
+        "clip": "中文abc",
+        "clip_width": 7,
+        "tail_clip": "中文abc",
+        "tail_clip_width": 7,
+        "wrap": [
+          "中文abc"
+        ],
+        "wrap_widths": [
+          7
+        ]
+      },
+      "2": {
+        "clip": "…",
+        "clip_width": 1,
+        "tail_clip": "…c",
+        "tail_clip_width": 2,
+        "wrap": [
+          "中",
+          "文",
+          "ab",
+          "c"
+        ],
+        "wrap_widths": [
+          2,
+          2,
+          2,
+          1
+        ]
+      },
+      "3": {
+        "clip": "中…",
+        "clip_width": 3,
+        "tail_clip": "…bc",
+        "tail_clip_width": 3,
+        "wrap": [
+          "中",
+          "文a",
+          "bc"
+        ],
+        "wrap_widths": [
+          2,
+          3,
+          2
+        ]
+      },
+      "4": {
+        "clip": "中…",
+        "clip_width": 3,
+        "tail_clip": "…abc",
+        "tail_clip_width": 4,
+        "wrap": [
+          "中文",
+          "abc"
+        ],
+        "wrap_widths": [
+          4,
+          3
+        ]
+      },
+      "5": {
+        "clip": "中文…",
+        "clip_width": 5,
+        "tail_clip": "…abc",
+        "tail_clip_width": 4,
+        "wrap": [
+          "中文a",
+          "bc"
+        ],
+        "wrap_widths": [
+          5,
+          2
+        ]
+      },
+      "7": {
+        "clip": "中文abc",
+        "clip_width": 7,
+        "tail_clip": "中文abc",
+        "tail_clip_width": 7,
+        "wrap": [
+          "中文abc"
+        ],
+        "wrap_widths": [
+          7
+        ]
+      }
+    },
+    "combining": {
+      "1": {
+        "clip": "…",
+        "clip_width": 1,
+        "tail_clip": "…",
+        "tail_clip_width": 1,
+        "wrap": [
+          "é",
+          "x"
+        ],
+        "wrap_widths": [
+          1,
+          1
+        ]
+      },
+      "10": {
+        "clip": "éx",
+        "clip_width": 2,
+        "tail_clip": "éx",
+        "tail_clip_width": 2,
+        "wrap": [
+          "éx"
+        ],
+        "wrap_widths": [
+          2
+        ]
+      },
+      "2": {
+        "clip": "éx",
+        "clip_width": 2,
+        "tail_clip": "éx",
+        "tail_clip_width": 2,
+        "wrap": [
+          "éx"
+        ],
+        "wrap_widths": [
+          2
+        ]
+      },
+      "3": {
+        "clip": "éx",
+        "clip_width": 2,
+        "tail_clip": "éx",
+        "tail_clip_width": 2,
+        "wrap": [
+          "éx"
+        ],
+        "wrap_widths": [
+          2
+        ]
+      },
+      "4": {
+        "clip": "éx",
+        "clip_width": 2,
+        "tail_clip": "éx",
+        "tail_clip_width": 2,
+        "wrap": [
+          "éx"
+        ],
+        "wrap_widths": [
+          2
+        ]
+      },
+      "5": {
+        "clip": "éx",
+        "clip_width": 2,
+        "tail_clip": "éx",
+        "tail_clip_width": 2,
+        "wrap": [
+          "éx"
+        ],
+        "wrap_widths": [
+          2
+        ]
+      },
+      "7": {
+        "clip": "éx",
+        "clip_width": 2,
+        "tail_clip": "éx",
+        "tail_clip_width": 2,
+        "wrap": [
+          "éx"
+        ],
+        "wrap_widths": [
+          2
+        ]
+      }
+    },
+    "devanagari": {
+      "1": {
+        "clip": "क्ष",
+        "clip_width": 1,
+        "tail_clip": "क्ष",
+        "tail_clip_width": 1,
+        "wrap": [
+          "क्ष"
+        ],
+        "wrap_widths": [
+          1
+        ]
+      },
+      "10": {
+        "clip": "क्ष",
+        "clip_width": 1,
+        "tail_clip": "क्ष",
+        "tail_clip_width": 1,
+        "wrap": [
+          "क्ष"
+        ],
+        "wrap_widths": [
+          1
+        ]
+      },
+      "2": {
+        "clip": "क्ष",
+        "clip_width": 1,
+        "tail_clip": "क्ष",
+        "tail_clip_width": 1,
+        "wrap": [
+          "क्ष"
+        ],
+        "wrap_widths": [
+          1
+        ]
+      },
+      "3": {
+        "clip": "क्ष",
+        "clip_width": 1,
+        "tail_clip": "क्ष",
+        "tail_clip_width": 1,
+        "wrap": [
+          "क्ष"
+        ],
+        "wrap_widths": [
+          1
+        ]
+      },
+      "4": {
+        "clip": "क्ष",
+        "clip_width": 1,
+        "tail_clip": "क्ष",
+        "tail_clip_width": 1,
+        "wrap": [
+          "क्ष"
+        ],
+        "wrap_widths": [
+          1
+        ]
+      },
+      "5": {
+        "clip": "क्ष",
+        "clip_width": 1,
+        "tail_clip": "क्ष",
+        "tail_clip_width": 1,
+        "wrap": [
+          "क्ष"
+        ],
+        "wrap_widths": [
+          1
+        ]
+      },
+      "7": {
+        "clip": "क्ष",
+        "clip_width": 1,
+        "tail_clip": "क्ष",
+        "tail_clip_width": 1,
+        "wrap": [
+          "क्ष"
+        ],
+        "wrap_widths": [
+          1
+        ]
+      }
+    },
+    "emoji_modifier_zwj": {
+      "10": {
+        "clip": "👩🏽‍🚀",
+        "clip_width": 2,
+        "tail_clip": "👩🏽‍🚀",
+        "tail_clip_width": 2,
+        "wrap": [
+          "👩🏽‍🚀"
+        ],
+        "wrap_widths": [
+          2
+        ]
+      },
+      "2": {
+        "clip": "👩🏽‍🚀",
+        "clip_width": 2,
+        "tail_clip": "👩🏽‍🚀",
+        "tail_clip_width": 2,
+        "wrap": [
+          "👩🏽‍🚀"
+        ],
+        "wrap_widths": [
+          2
+        ]
+      },
+      "3": {
+        "clip": "👩🏽‍🚀",
+        "clip_width": 2,
+        "tail_clip": "👩🏽‍🚀",
+        "tail_clip_width": 2,
+        "wrap": [
+          "👩🏽‍🚀"
+        ],
+        "wrap_widths": [
+          2
+        ]
+      },
+      "4": {
+        "clip": "👩🏽‍🚀",
+        "clip_width": 2,
+        "tail_clip": "👩🏽‍🚀",
+        "tail_clip_width": 2,
+        "wrap": [
+          "👩🏽‍🚀"
+        ],
+        "wrap_widths": [
+          2
+        ]
+      },
+      "5": {
+        "clip": "👩🏽‍🚀",
+        "clip_width": 2,
+        "tail_clip": "👩🏽‍🚀",
+        "tail_clip_width": 2,
+        "wrap": [
+          "👩🏽‍🚀"
+        ],
+        "wrap_widths": [
+          2
+        ]
+      },
+      "7": {
+        "clip": "👩🏽‍🚀",
+        "clip_width": 2,
+        "tail_clip": "👩🏽‍🚀",
+        "tail_clip_width": 2,
+        "wrap": [
+          "👩🏽‍🚀"
+        ],
+        "wrap_widths": [
+          2
+        ]
+      }
+    },
+    "family": {
+      "10": {
+        "clip": "👨‍👩‍👧‍👦",
+        "clip_width": 2,
+        "tail_clip": "👨‍👩‍👧‍👦",
+        "tail_clip_width": 2,
+        "wrap": [
+          "👨‍👩‍👧‍👦"
+        ],
+        "wrap_widths": [
+          2
+        ]
+      },
+      "2": {
+        "clip": "👨‍👩‍👧‍👦",
+        "clip_width": 2,
+        "tail_clip": "👨‍👩‍👧‍👦",
+        "tail_clip_width": 2,
+        "wrap": [
+          "👨‍👩‍👧‍👦"
+        ],
+        "wrap_widths": [
+          2
+        ]
+      },
+      "3": {
+        "clip": "👨‍👩‍👧‍👦",
+        "clip_width": 2,
+        "tail_clip": "👨‍👩‍👧‍👦",
+        "tail_clip_width": 2,
+        "wrap": [
+          "👨‍👩‍👧‍👦"
+        ],
+        "wrap_widths": [
+          2
+        ]
+      },
+      "4": {
+        "clip": "👨‍👩‍👧‍👦",
+        "clip_width": 2,
+        "tail_clip": "👨‍👩‍👧‍👦",
+        "tail_clip_width": 2,
+        "wrap": [
+          "👨‍👩‍👧‍👦"
+        ],
+        "wrap_widths": [
+          2
+        ]
+      },
+      "5": {
+        "clip": "👨‍👩‍👧‍👦",
+        "clip_width": 2,
+        "tail_clip": "👨‍👩‍👧‍👦",
+        "tail_clip_width": 2,
+        "wrap": [
+          "👨‍👩‍👧‍👦"
+        ],
+        "wrap_widths": [
+          2
+        ]
+      },
+      "7": {
+        "clip": "👨‍👩‍👧‍👦",
+        "clip_width": 2,
+        "tail_clip": "👨‍👩‍👧‍👦",
+        "tail_clip_width": 2,
+        "wrap": [
+          "👨‍👩‍👧‍👦"
+        ],
+        "wrap_widths": [
+          2
+        ]
+      }
+    },
+    "flag": {
+      "10": {
+        "clip": "🇨🇳",
+        "clip_width": 2,
+        "tail_clip": "🇨🇳",
+        "tail_clip_width": 2,
+        "wrap": [
+          "🇨🇳"
+        ],
+        "wrap_widths": [
+          2
+        ]
+      },
+      "2": {
+        "clip": "🇨🇳",
+        "clip_width": 2,
+        "tail_clip": "🇨🇳",
+        "tail_clip_width": 2,
+        "wrap": [
+          "🇨🇳"
+        ],
+        "wrap_widths": [
+          2
+        ]
+      },
+      "3": {
+        "clip": "🇨🇳",
+        "clip_width": 2,
+        "tail_clip": "🇨🇳",
+        "tail_clip_width": 2,
+        "wrap": [
+          "🇨🇳"
+        ],
+        "wrap_widths": [
+          2
+        ]
+      },
+      "4": {
+        "clip": "🇨🇳",
+        "clip_width": 2,
+        "tail_clip": "🇨🇳",
+        "tail_clip_width": 2,
+        "wrap": [
+          "🇨🇳"
+        ],
+        "wrap_widths": [
+          2
+        ]
+      },
+      "5": {
+        "clip": "🇨🇳",
+        "clip_width": 2,
+        "tail_clip": "🇨🇳",
+        "tail_clip_width": 2,
+        "wrap": [
+          "🇨🇳"
+        ],
+        "wrap_widths": [
+          2
+        ]
+      },
+      "7": {
+        "clip": "🇨🇳",
+        "clip_width": 2,
+        "tail_clip": "🇨🇳",
+        "tail_clip_width": 2,
+        "wrap": [
+          "🇨🇳"
+        ],
+        "wrap_widths": [
+          2
+        ]
+      }
+    },
+    "hangul_jamo": {
+      "10": {
+        "clip": "가",
+        "clip_width": 2,
+        "tail_clip": "가",
+        "tail_clip_width": 2,
+        "wrap": [
+          "가"
+        ],
+        "wrap_widths": [
+          2
+        ]
+      },
+      "2": {
+        "clip": "가",
+        "clip_width": 2,
+        "tail_clip": "가",
+        "tail_clip_width": 2,
+        "wrap": [
+          "가"
+        ],
+        "wrap_widths": [
+          2
+        ]
+      },
+      "3": {
+        "clip": "가",
+        "clip_width": 2,
+        "tail_clip": "가",
+        "tail_clip_width": 2,
+        "wrap": [
+          "가"
+        ],
+        "wrap_widths": [
+          2
+        ]
+      },
+      "4": {
+        "clip": "가",
+        "clip_width": 2,
+        "tail_clip": "가",
+        "tail_clip_width": 2,
+        "wrap": [
+          "가"
+        ],
+        "wrap_widths": [
+          2
+        ]
+      },
+      "5": {
+        "clip": "가",
+        "clip_width": 2,
+        "tail_clip": "가",
+        "tail_clip_width": 2,
+        "wrap": [
+          "가"
+        ],
+        "wrap_widths": [
+          2
+        ]
+      },
+      "7": {
+        "clip": "가",
+        "clip_width": 2,
+        "tail_clip": "가",
+        "tail_clip_width": 2,
+        "wrap": [
+          "가"
+        ],
+        "wrap_widths": [
+          2
+        ]
+      }
+    },
+    "keycap": {
+      "10": {
+        "clip": "1️⃣",
+        "clip_width": 2,
+        "tail_clip": "1️⃣",
+        "tail_clip_width": 2,
+        "wrap": [
+          "1️⃣"
+        ],
+        "wrap_widths": [
+          2
+        ]
+      },
+      "2": {
+        "clip": "1️⃣",
+        "clip_width": 2,
+        "tail_clip": "1️⃣",
+        "tail_clip_width": 2,
+        "wrap": [
+          "1️⃣"
+        ],
+        "wrap_widths": [
+          2
+        ]
+      },
+      "3": {
+        "clip": "1️⃣",
+        "clip_width": 2,
+        "tail_clip": "1️⃣",
+        "tail_clip_width": 2,
+        "wrap": [
+          "1️⃣"
+        ],
+        "wrap_widths": [
+          2
+        ]
+      },
+      "4": {
+        "clip": "1️⃣",
+        "clip_width": 2,
+        "tail_clip": "1️⃣",
+        "tail_clip_width": 2,
+        "wrap": [
+          "1️⃣"
+        ],
+        "wrap_widths": [
+          2
+        ]
+      },
+      "5": {
+        "clip": "1️⃣",
+        "clip_width": 2,
+        "tail_clip": "1️⃣",
+        "tail_clip_width": 2,
+        "wrap": [
+          "1️⃣"
+        ],
+        "wrap_widths": [
+          2
+        ]
+      },
+      "7": {
+        "clip": "1️⃣",
+        "clip_width": 2,
+        "tail_clip": "1️⃣",
+        "tail_clip_width": 2,
+        "wrap": [
+          "1️⃣"
+        ],
+        "wrap_widths": [
+          2
+        ]
+      }
+    },
+    "skin_tone": {
+      "10": {
+        "clip": "👩🏽",
+        "clip_width": 2,
+        "tail_clip": "👩🏽",
+        "tail_clip_width": 2,
+        "wrap": [
+          "👩🏽"
+        ],
+        "wrap_widths": [
+          2
+        ]
+      },
+      "2": {
+        "clip": "👩🏽",
+        "clip_width": 2,
+        "tail_clip": "👩🏽",
+        "tail_clip_width": 2,
+        "wrap": [
+          "👩🏽"
+        ],
+        "wrap_widths": [
+          2
+        ]
+      },
+      "3": {
+        "clip": "👩🏽",
+        "clip_width": 2,
+        "tail_clip": "👩🏽",
+        "tail_clip_width": 2,
+        "wrap": [
+          "👩🏽"
+        ],
+        "wrap_widths": [
+          2
+        ]
+      },
+      "4": {
+        "clip": "👩🏽",
+        "clip_width": 2,
+        "tail_clip": "👩🏽",
+        "tail_clip_width": 2,
+        "wrap": [
+          "👩🏽"
+        ],
+        "wrap_widths": [
+          2
+        ]
+      },
+      "5": {
+        "clip": "👩🏽",
+        "clip_width": 2,
+        "tail_clip": "👩🏽",
+        "tail_clip_width": 2,
+        "wrap": [
+          "👩🏽"
+        ],
+        "wrap_widths": [
+          2
+        ]
+      },
+      "7": {
+        "clip": "👩🏽",
+        "clip_width": 2,
+        "tail_clip": "👩🏽",
+        "tail_clip_width": 2,
+        "wrap": [
+          "👩🏽"
+        ],
+        "wrap_widths": [
+          2
+        ]
+      }
+    },
+    "variation16": {
+      "10": {
+        "clip": "❤️",
+        "clip_width": 2,
+        "tail_clip": "❤️",
+        "tail_clip_width": 2,
+        "wrap": [
+          "❤️"
+        ],
+        "wrap_widths": [
+          2
+        ]
+      },
+      "2": {
+        "clip": "❤️",
+        "clip_width": 2,
+        "tail_clip": "❤️",
+        "tail_clip_width": 2,
+        "wrap": [
+          "❤️"
+        ],
+        "wrap_widths": [
+          2
+        ]
+      },
+      "3": {
+        "clip": "❤️",
+        "clip_width": 2,
+        "tail_clip": "❤️",
+        "tail_clip_width": 2,
+        "wrap": [
+          "❤️"
+        ],
+        "wrap_widths": [
+          2
+        ]
+      },
+      "4": {
+        "clip": "❤️",
+        "clip_width": 2,
+        "tail_clip": "❤️",
+        "tail_clip_width": 2,
+        "wrap": [
+          "❤️"
+        ],
+        "wrap_widths": [
+          2
+        ]
+      },
+      "5": {
+        "clip": "❤️",
+        "clip_width": 2,
+        "tail_clip": "❤️",
+        "tail_clip_width": 2,
+        "wrap": [
+          "❤️"
+        ],
+        "wrap_widths": [
+          2
+        ]
+      },
+      "7": {
+        "clip": "❤️",
+        "clip_width": 2,
+        "tail_clip": "❤️",
+        "tail_clip_width": 2,
+        "wrap": [
+          "❤️"
+        ],
+        "wrap_widths": [
+          2
+        ]
+      }
+    }
+  },
+  "purpose": "Accepted pre-refactor grapheme/width/truncation/wrap/table behavior; step 2 and later must preserve it. Widths below a cluster's own width are intentionally not frozen as accepted behavior.",
+  "samples": {
+    "ambiguous": {
+      "cluster_widths": [
+        1,
+        1,
+        1
+      ],
+      "display_width": 3,
+      "graphemes": [
+        "·",
+        "Ω",
+        "§"
+      ],
+      "text": "·Ω§"
+    },
+    "ascii": {
+      "cluster_widths": [
+        1,
+        1,
+        1,
+        1,
+        1
+      ],
+      "display_width": 5,
+      "graphemes": [
+        "a",
+        "s",
+        "c",
+        "i",
+        "i"
+      ],
+      "text": "ascii"
+    },
+    "chinese": {
+      "cluster_widths": [
+        2,
+        2,
+        1,
+        1,
+        1
+      ],
+      "display_width": 7,
+      "graphemes": [
+        "中",
+        "文",
+        "a",
+        "b",
+        "c"
+      ],
+      "text": "中文abc"
+    },
+    "cjk_extension": {
+      "cluster_widths": [
+        2
+      ],
+      "display_width": 2,
+      "graphemes": [
+        "𠀀"
+      ],
+      "text": "𠀀"
+    },
+    "combining": {
+      "cluster_widths": [
+        1,
+        1
+      ],
+      "display_width": 2,
+      "graphemes": [
+        "é",
+        "x"
+      ],
+      "text": "éx"
+    },
+    "controls": {
+      "cluster_widths": [
+        1,
+        0,
+        1,
+        0,
+        1,
+        0
+      ],
+      "display_width": 3,
+      "graphemes": [
+        "A",
+        "\t",
+        "B",
+        "\n",
+        "C",
+        ""
+      ],
+      "text": "A\tB\nC"
+    },
+    "decomposed_precomposed": {
+      "cluster_widths": [
+        1,
+        1,
+        1
+      ],
+      "display_width": 3,
+      "graphemes": [
+        "é",
+        " ",
+        "é"
+      ],
+      "text": "é é"
+    },
+    "devanagari": {
+      "cluster_widths": [
+        1
+      ],
+      "display_width": 1,
+      "graphemes": [
+        "क्ष"
+      ],
+      "text": "क्ष"
+    },
+    "double_combining": {
+      "cluster_widths": [
+        1,
+        1
+      ],
+      "display_width": 2,
+      "graphemes": [
+        "á̂",
+        "z"
+      ],
+      "text": "á̂z"
+    },
+    "emoji_modifier_zwj": {
+      "cluster_widths": [
+        2
+      ],
+      "display_width": 2,
+      "graphemes": [
+        "👩🏽‍🚀"
+      ],
+      "text": "👩🏽‍🚀"
+    },
+    "family": {
+      "cluster_widths": [
+        2
+      ],
+      "display_width": 2,
+      "graphemes": [
+        "👨‍👩‍👧‍👦"
+      ],
+      "text": "👨‍👩‍👧‍👦"
+    },
+    "flag": {
+      "cluster_widths": [
+        2
+      ],
+      "display_width": 2,
+      "graphemes": [
+        "🇨🇳"
+      ],
+      "text": "🇨🇳"
+    },
+    "fullwidth": {
+      "cluster_widths": [
+        2
+      ],
+      "display_width": 2,
+      "graphemes": [
+        "Ａ"
+      ],
+      "text": "Ａ"
+    },
+    "hangul_jamo": {
+      "cluster_widths": [
+        2
+      ],
+      "display_width": 2,
+      "graphemes": [
+        "가"
+      ],
+      "text": "가"
+    },
+    "keycap": {
+      "cluster_widths": [
+        2
+      ],
+      "display_width": 2,
+      "graphemes": [
+        "1️⃣"
+      ],
+      "text": "1️⃣"
+    },
+    "keycap_no_vs": {
+      "cluster_widths": [
+        2
+      ],
+      "display_width": 2,
+      "graphemes": [
+        "1⃣"
+      ],
+      "text": "1⃣"
+    },
+    "skin_tone": {
+      "cluster_widths": [
+        2
+      ],
+      "display_width": 2,
+      "graphemes": [
+        "👩🏽"
+      ],
+      "text": "👩🏽"
+    },
+    "soft_hyphen": {
+      "cluster_widths": [
+        1
+      ],
+      "display_width": 1,
+      "graphemes": [
+        "­"
+      ],
+      "text": "­"
+    },
+    "subdivision_flag": {
+      "cluster_widths": [
+        2
+      ],
+      "display_width": 2,
+      "graphemes": [
+        "🏴󠁧󠁢󠁥󠁮󠁧󠁿"
+      ],
+      "text": "🏴󠁧󠁢󠁥󠁮󠁧󠁿"
+    },
+    "thai": {
+      "cluster_widths": [
+        1
+      ],
+      "display_width": 1,
+      "graphemes": [
+        "กำ"
+      ],
+      "text": "กำ"
+    },
+    "two_flags": {
+      "cluster_widths": [
+        2,
+        2
+      ],
+      "display_width": 4,
+      "graphemes": [
+        "🇨🇳",
+        "🇺🇸"
+      ],
+      "text": "🇨🇳🇺🇸"
+    },
+    "variation15": {
+      "cluster_widths": [
+        1
+      ],
+      "display_width": 1,
+      "graphemes": [
+        "❤︎"
+      ],
+      "text": "❤︎"
+    },
+    "variation16": {
+      "cluster_widths": [
+        2
+      ],
+      "display_width": 2,
+      "graphemes": [
+        "❤️"
+      ],
+      "text": "❤️"
+    },
+    "zero_width_space": {
+      "cluster_widths": [
+        1,
+        0,
+        1
+      ],
+      "display_width": 2,
+      "graphemes": [
+        "a",
+        "​",
+        "b"
+      ],
+      "text": "a​b"
+    },
+    "zwj": {
+      "cluster_widths": [
+        2
+      ],
+      "display_width": 2,
+      "graphemes": [
+        "👩‍🔬"
+      ],
+      "text": "👩‍🔬"
+    }
+  },
+  "schema": 1,
+  "source": "bin/renorm_display.py at f8debc7fa17c3e610209f632671e7972962a4404",
+  "tables": {
+    "120": [
+      "Project   Path               Status    Note",
+      "────────  ─────────────────  ────────  ─────────────────────────",
+      "中文项目  /data/项目/长名称  Attached  é 👩🏽‍💻",
+      "ascii     /data/tmp/demo     Closed    1️⃣ 🇨🇳",
+      "empty     —                  —         á b cá b cá b cá b cá b c"
+    ],
+    "24": [
+      "Project  中文项目",
+      "Path     /data/项目/长名",
+      "         称",
+      "Status   Attached",
+      "Note     é 👩🏽‍💻",
+      "",
+      "Project  ascii",
+      "Path     /data/tmp/demo",
+      "Status   Closed",
+      "Note     1️⃣ 🇨🇳",
+      "",
+      "Project  empty",
+      "Path     —",
+      "Status   —",
+      "Note     á b cá b cá b c",
+      "         á b cá b c"
+    ],
+    "36": [
+      "Project   Path          Status  Note",
+      "────────  ────────────  ──────  ────",
+      "中文项目  /data/项目/…  Attac…  é 👩🏽‍💻",
+      "ascii     /data/tmp/d…  Closed  1️⃣ …",
+      "empty     —             —       á b…"
+    ],
+    "48": [
+      "Project   Path               Status    Note",
+      "────────  ─────────────────  ────────  ─────────",
+      "中文项目  /data/项目/长名称  Attached  é 👩🏽‍💻",
+      "ascii     /data/tmp/demo     Closed    1️⃣ 🇨🇳",
+      "empty     —                  —         á b cá b…"
+    ],
+    "80": [
+      "Project   Path               Status    Note",
+      "────────  ─────────────────  ────────  ─────────────────────────",
+      "中文项目  /data/项目/长名称  Attached  é 👩🏽‍💻",
+      "ascii     /data/tmp/demo     Closed    1️⃣ 🇨🇳",
+      "empty     —                  —         á b cá b cá b cá b cá b c"
+    ],
+    "empty": [
+      "Project  Path  Status  Note",
+      "───────  ────  ──────  ────",
+      "—"
+    ]
+  }
+}

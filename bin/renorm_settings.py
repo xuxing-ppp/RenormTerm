@@ -19,11 +19,20 @@ VERSION = 1
 LOCK_TIMEOUT = 1.0
 THEMES = ("dark", "light")
 
+SHORTCUTS = json.loads((Path(__file__).resolve().parents[1] / "config/shortcuts.json").read_text())
+
 REGISTRY = (
     {"key": "menu_theme", "section": "appearance",
      "type": "enum", "values": THEMES, "default": "dark"},
     {"key": "tab_icons", "section": "editor", "type": "bool", "default": True},
     {"key": "temporary_file_tabs", "section": "editor", "type": "bool", "default": True},
+    {"key": "tree_follow", "section": "editor", "type": "bool", "default": False},
+    {"key": "tree_hidden", "section": "editor", "type": "bool", "default": False},
+    {"key": "tree_ignored", "section": "editor", "type": "bool", "default": True},
+    {"key": "workspace_prefix", "section": "workspace", "type": "enum",
+     "values": tuple(SHORTCUTS["prefixes"]), "default": SHORTCUTS["prefix"]},
+    {"key": "hint_delay", "section": "workspace", "type": "int",
+     "values": tuple(SHORTCUTS["delays"]), "default": SHORTCUTS["delay"]},
     {"key": "typst_save_only", "section": "preview", "type": "bool", "default": False},
 )
 BY_KEY = {item["key"]: item for item in REGISTRY}
@@ -105,7 +114,7 @@ def validate(data, catalog=None):
         if item["type"] == "bool":
             if not isinstance(value, bool):
                 raise SettingsError(f"{key} must be true or false")
-        elif value not in item["values"]:
+        elif value not in item["values"] or (item["type"] == "int" and type(value) is not int):
             raise SettingsError(f"Unknown {key}: {value!r}")
         if value == item["default"]:
             result.pop(key, None)
@@ -245,6 +254,11 @@ def set_value(config, root, key, value):
                 raise SettingsError(f"{key} must be on or off")
         elif not isinstance(value, bool):
             raise SettingsError(f"{key} must be true or false")
+    elif item["type"] == "int":
+        if isinstance(value, str) and value in map(str, item["values"]):
+            parsed = int(value)
+        if type(parsed) is not int or parsed not in item["values"]:
+            raise SettingsError(f"Unknown {key}: {value!r}")
     elif parsed not in item["values"]:
         raise SettingsError(f"Unknown {key}: {value!r}")
 

@@ -3,7 +3,7 @@ local api = vim.api
 local terminals = require("renorm.terminals")
 local files = require("renorm.files")
 local dialog = require("renorm.dialog")
-local registry = vim.json.decode(table.concat(vim.fn.readfile(vim.env.RENORM_CONFIG .. "/../shortcuts.json"), "\n"))
+local registry = require("renorm.settings").shortcuts
 local by_id = {}
 local project = require("renorm.project")
 local function main_file()
@@ -25,46 +25,14 @@ local actions = {
   toggle_editor = function() require("renorm.workspace").toggle_editor() end,
   git = function() require("renorm.git").open() end,
   format = function()
-    local features = require("renorm.features")
-    local filetype = vim.bo.filetype
-    if features.config_status() == "invalid" then
-      vim.notify("Formatting is unavailable: RenormTerm configuration is invalid.",
-        vim.log.levels.WARN)
-      return
+    if vim.fn.exists(":EditorFormat") == 2 then
+      vim.cmd.EditorFormat()
+    else
+      vim.notify("No formatter configured. See plugins.lua in Personal configuration.", vim.log.levels.INFO)
     end
-    -- Languages without a Formatter component keep their previous LSP
-    -- formatting fallback. Only a declared component can be disabled.
-    if features.has_component(filetype, "formatter")
-        and not features.supports_component(filetype, "formatter") then
-      vim.notify("No formatter is available for this filetype.", vim.log.levels.INFO)
-      return
-    end
-    if features.has_component(filetype, "formatter")
-        and not features.component(filetype, "formatter") then
-      vim.notify("Formatting is disabled for this language. Enable it in RenormTerm Manager.",
-        vim.log.levels.INFO)
-      return
-    end
-    for _, required in ipairs(features.component_requires(filetype, "formatter")) do
-      if not features.component(filetype, required) then
-        local label = required == "lsp" and "Language Server" or required
-        vim.notify("Formatting requires the " .. label
-          .. " component for this language. Enable it in RenormTerm Manager.",
-          vim.log.levels.INFO)
-        return
-      end
-    end
-    require("conform").format()
   end,
   python = function() vim.cmd.VenvSelect() end,
   diagnostics = vim.diagnostic.setloclist,
-  manager = function()
-    if not vim.env.RENORM_ENTRY then
-      vim.notify("RenormTerm Manager is unavailable outside RenormTerm", vim.log.levels.WARN)
-      return
-    end
-    vim.fn.jobstart({ vim.env.RENORM_ENTRY, "_manager-open" }, { detach = true })
-  end,
   settings = function()
     if not vim.env.RENORM_ENTRY then
       vim.notify("RenormTerm Settings is unavailable outside RenormTerm", vim.log.levels.WARN)
@@ -124,14 +92,17 @@ local function description(entry)
 end
 
 local function help()
-  local lines = { "Space in Normal mode  ·  Ctrl-r or optional F8 in the workspace", "" }
+  local lines = { "Space in Normal mode  ·  Workspace prefix in any mode", "" }
   for _, entry in ipairs(registry.actions) do
     local keys = vim.list_extend({ entry[1] }, type(entry[5]) == "table" and entry[5] or {})
     lines[#lines + 1] = ("%-16s %s"):format(table.concat(keys, " / "), description(entry))
   end
   vim.list_extend(lines, { "", "Space , or renorm settings opens RenormTerm Settings.", "",
-    "Press Ctrl-r or F8 twice to pass it through.", "",
-    "Detach keeps the workspace running. With multiple clients, use Ctrl-r or enabled F8 on your connection.",
+    "Settings → Workspace (4)    Choose a prefix for the next connection.",
+    "Default " .. registry.prefix .. "    Example: F8 then w d detaches when F8 is selected.",
+    "Esc cancels. Press the workspace prefix twice to pass it through.",
+    "Restart the workspace to change the shortcut hint delay.", "",
+    "Detach keeps the workspace running. With multiple clients, use the prefix on your connection.",
     "In an editor split, :q and :close move its tabs. The last editor split stays open.",
     ":wq saves first. :only merges editor splits. :bd closes a file tab. :qa exits the editor.", "", "File tree" })
   vim.list_extend(lines, files.shortcut_lines())
@@ -193,9 +164,9 @@ function M.setup()
         end
         vim.keymap.set("n", lhs, run, { desc = description(entry), silent = true })
       end
-      if vim.tbl_contains({ "find", "grep", "terminal", "help", "manager" }, id)
+      if vim.tbl_contains({ "find", "grep", "terminal", "help" }, id)
         or (vim.env.RENORM_WORKSPACE and (id == "switch_tab" or id == "detach")) then
-        featured[#featured + 1] = { label = function() return "Space / Ctrl-r  " .. entry[1] end,
+        featured[#featured + 1] = { label = function() return "Space / Prefix  " .. entry[1] end,
           desc = entry[3], run = run }
       end
     end
@@ -203,7 +174,7 @@ function M.setup()
   if vim.env.RENORM_WORKSPACE then
     for _, key in ipairs({ "l", "b" }) do
       featured[#featured + 1] = {
-        label = function() return "Space / Ctrl-r  " .. key end,
+        label = function() return "Space / Prefix  " .. key end,
         desc = registry.groups[key],
         run = function() which.show({ keys = "<Space>" .. key }) end,
       }

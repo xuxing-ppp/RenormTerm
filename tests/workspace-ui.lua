@@ -1565,9 +1565,12 @@ local function test()
       picker:action(picker.opts.win.list.keys[vim.env.RENORM_TEST_BROWSER_KEY])
       return
     end
-    assert(vim.wo[picker.list.win.win].winbar:find("o open project", 1, true),
-      "browse project hint is stale")
-    assert(vim.wo[picker.list.win.win].winbar:find("New File%%T   %%2@"))
+    local header = require("renorm.files").browse_header()
+    assert(header:find("o open project", 1, true), "browse project hint is stale")
+    assert(header:find("a New File%%T   %%2@.-@A New Folder%%T"))
+    local win = picker.list.win.win
+    local visible = api.nvim_eval_statusline(vim.wo[win].winbar, { winid = win, use_winbar = true }).str
+    assert(visible:find("a New File   A New Folder", 1, true), visible)
     local office = picker:cwd() .. "/rb fixture.docx"
     vim.fn.writefile({ "office fixture" }, office)
     picker:action("explorer_update")

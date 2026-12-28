@@ -12,12 +12,22 @@ root even when the tree is browsing another directory.
 An empty workspace opens a welcome page beside the file tree. Opening a file or
 terminal replaces it; the welcome page returns when you close the last tab.
 
-Use **Space** in Neovim Normal mode or **Ctrl-r** in the workspace, then enter a
-shortcut. Pause after the prefix to see available actions. Press Esc to cancel
-the prefix; press Ctrl-r twice to send a literal Ctrl-r. Set
-`RENORM_WORKSPACE_PREFIX=F8` before connecting to enable F8 as the workspace
-prefix with double-F8 passthrough. `Space ?` or `:IdeHelp` opens the in-editor
+Use **Space** in Neovim Normal mode or the workspace prefix (default
+**Ctrl-r**) in any pane. Pause to see actions, press Esc to cancel, or
+press the active prefix twice to send it once. Examples assume Ctrl-r.
+To free Ctrl-r, open `renorm settings`, press `4` for **Workspace** and set
+**Global prefix** to F8. Detach with the old prefix (`Ctrl-r w d` by default)
+and reconnect. Use `F8 ,` to open Settings and `F8 w d` to detach on that
+connection. Clients already connected keep their own prefixes.
+`RENORM_WORKSPACE_PREFIX=F8` uses only F8 for that connection and leaves
+the saved preference alone. `Space ?` or `:IdeHelp` opens the in-editor
 reference. See the [complete shortcut reference](../README.md#shortcut-reference).
+
+In the starter configuration, Up and Down move one displayed row at a time
+in wrapped text, including in Insert mode. `j`, `k` and counted moves keep
+their usual behavior. Existing personal files are preserved. To adopt the
+new mappings, copy the arrow section from [starter.lua](../config/nvim/starter.lua)
+into your personal `init.lua`.
 
 ## File operations
 
@@ -41,14 +51,21 @@ Shift-Tab or Ctrl-a to select multiple items.
 | `d` / `u` | Move to system Trash with confirmation / undo the most recent deletion in this session. |
 
 Right-click for contextual actions such as **Browse Here**, **Move to Trash**
-and **Undo Delete**. Menu keys are displayed as Enter, Backspace and similar
-names; check the path in the Trash confirmation. The project root and its
+and **Undo Delete**. Check the path in the Trash confirmation. The project root and its
 ancestors are protected. Repeated undo restores items in reverse order and
 preserves anything already at the original path.
 
-The standalone browser shares these file operations. A new file is revealed in
-the browser, and relative move or rename paths use the browser's starting
-directory; the workspace tree resolves them from the project root.
+For **Move** (`m`), enter an existing directory to keep the filename, or a
+full destination path to change the name too. For example, move `notes.txt`
+to `drafts/` to keep its name, or to `drafts/today.txt` to rename it.
+With multiple items selected using Tab, right-click a selected item and choose
+**Move** to enter a folder, or right-click the destination folder and choose
+**Move**. Review the confirmation before proceeding.
+
+The standalone browser shares these file operations. It reveals newly created
+files and resolves relative move paths from the directory where you started
+browsing. The workspace tree uses the project root. **Rename** (`r`) takes a
+single name in the same directory.
 
 ## Tabs and splits
 
@@ -151,8 +168,7 @@ Tab icons are enabled by default: files use the bundled file-type icon set,
 temporary terminals use a terminal icon, and persistent terminals use a server
 icon. Run `:IdeTabIcons off` to use the text fallback (`[P]` for persistent
 terminals); the bare command toggles. The stored preference applies immediately
-and on future launches; `vim.g.renorm_tab_icons` in `local.lua` overrides it.
-Glyph rendering depends on the terminal client's font, including over SSH; the
+and on future launches. Glyph rendering depends on the terminal client's font, including over SSH; the
 text indicators remain fully functional without a Nerd Font. File-type icons
 come from the bundled, locked internal Neovim plugin `nvim-web-devicons`; they
 are not a Manage dependency.
@@ -171,7 +187,7 @@ key. See [clipboard behavior](architecture.md#clipboard).
 After an SSH connection drops, reconnect to the same host and open the same
 project path to return to the running workspace. Use `w d` or `Ctrl-r w d` to
 detach deliberately while keeping the workspace running. With multiple clients,
-use Ctrl-r or enabled F8 before `w d` on the connection you want to detach, or
+use the active workspace prefix before `w d` on the connection you want to detach, or
 close that specific client. On Ubuntu, the user systemd manager must survive the
 last SSH logout for disconnected jobs to keep running. See
 [SSH troubleshooting](troubleshooting.md#an-ssh-connection-drops) and
@@ -182,10 +198,9 @@ last SSH logout for disconnected jobs to keep running. See
 Editable text files—including Markdown, HTML, RST, TeX, Org, RTF, CSV and
 Typst—open in the editor with Enter, double-click or file search. DOCX, PPTX,
 ODT, EPUB and XLSX follow Preview Settings. PDFs and images open in their
-optional viewer when the corresponding feature is enabled. Markdown preview is
-part of the core workspace. Enable **PDF Preview**, **Image Preview**,
-**Typst Static Preview**, **Typst Live Preview** and **Extended Document
-Preview** independently in Manager; one feature never enables another.
+viewer on demand. Markdown preview is part of the core workspace.
+Use **Settings → Preview** to choose per-format defaults and Typst refresh
+behavior. Check viewer dependencies in **Manager → Packages**.
 
 | Shortcut | Behavior |
 | --- | --- |
@@ -217,24 +232,23 @@ confirmation. Preferences are global and written atomically.
 
 ### Supported viewers
 
-- **PDF** uses TermPDF and requires **PDF Preview**. A PDF opens directly.
-- **Images** use timg on Ubuntu and the built-in AppKit viewer on macOS; enable
-  **Image Preview**. In an image viewer, `+`/`=` and `-` zoom, arrows pan, `0`
+- **PDF** opens directly in TermPDF.
+- **Images** use timg on Ubuntu and the built-in AppKit viewer on macOS. In an image viewer, `+`/`=` and `-` zoom, arrows pan, `0`
   fits, `1` shows original size, `r` reloads, and the mouse wheel zooms.
   `q`, `b c` or Esc closes the viewer.
 - **Markdown** opens in a read-only pane with scrolling and `/` search. Saving
   the source refreshes it; scroll position and cursor are restored on reopen.
-- **Typst static PDF preview** requires **Typst Static Preview** and uses the
+- **Typst static PDF preview** uses the
   Typst CLI with TermPDF. `p p` compiles the source into a temporary PDF. Saving
   the source or an imported `.typ` file under the project root recompiles it
   automatically; the viewer reloads atomically without losing position or zoom.
-- **Typst live PDF preview** requires **Typst Live Preview** and uses Tinymist
+- **Typst live PDF preview** uses Tinymist
   with TermPDF. `p l` updates as you type (or on save when Settings sets Typst
   live-preview refresh to **On save**) and retains the last valid rendering
   after errors. It never switches automatically to static compilation. With the
   Typst Language Server component disabled, live preview starts a preview-only
   Tinymist service and releases it after the last live preview closes.
-- **Extended Document Preview** requires **Extended Document Preview** and uses
+- **Extended Document Preview** uses
   Pandoc to convert DOCX, PPTX, ODT, EPUB, XLSX, HTML, RST, TeX, Org, RTF, CSV
   and Typst to Markdown or PDF where supported. Typst-to-Markdown conversion
   requires a Pandoc build with its Typst reader; converted PDF output also uses
@@ -283,10 +297,12 @@ failed refresh keeps the previous valid rendering.
 
 With a compatible TermPDF build that advertises `--control-socket`, live Typst
 preview supports bidirectional source/PDF navigation. Use `p j` or left-click
-source text to move the PDF to the current source position. Click rendered PDF
-text or press `s` in TermPDF to move the source to that position. Both
-directions keep keyboard focus in the pane where the request started; reverse
-navigation does not move the PDF viewport, zoom or native cursor. Synchronization
+source text to move the PDF to the current source position without changing
+pane focus. Click rendered PDF text or press `s` in TermPDF to jump back to
+the source. A successful jump focuses the editor and highlights the mapped
+text for one second. When Tinymist returns only a point, the highlight covers
+the character at the cursor and up to three characters on either side.
+The PDF viewport, zoom and native cursor stay unchanged. Synchronization
 pauses while the PDF is fullscreen or the editor is hidden and resumes in the
 normal split layout. Without control-socket support, ordinary PDF viewing
 remains available and synchronization reports that it is unavailable.
@@ -295,8 +311,7 @@ If a position has no mapping, click another position immediately. Rapid
 clicks can produce a late jump. See [Troubleshooting](troubleshooting.md#a-document-preview-fails).
 
 Use `c c`, `:IdeCompile [file]` or the tree context menu to compile a Typst
-document with the Typst CLI. Enable the **Compiler** component under Typst in
-Language Support. Compilation is independent of every preview feature and does
+document with the Typst CLI. Compilation runs on demand and does
 not require Tinymist, TermPDF or Pandoc. The PDF is written beside the source
 with the same name. If the source buffer has unsaved changes, RenormTerm offers
 **Save and Compile** or **Cancel**. RenormTerm asks before replacing an existing
@@ -378,104 +393,144 @@ explains that `rb` is needed to change directory. `q` returns to the shell in th
 directory being browsed. The standalone browser opens regular text files and
 matches active directory searches by basename while retaining ancestor
 directories for context. Previews are available in the workspace tree; the
-standalone browser shares file operations as described above.
+standalone browser shares file operations as described above. Press `a` for a
+new file or `A` for a new folder, or click either label at the top. Wider
+windows also show shortcuts for search, rename, move and other actions.
+Right-click a folder and choose **Open as Project** to open that folder.
 
 ## Manager
 
-Open `renorm manage`, or use workspace shortcut `m`. Inside a workspace Manager
-opens in a full-screen floating Zellij pane; a second request focuses the
-existing pane, and closing it returns to the originating pane without changing
-the project layout. Outside a workspace it runs in the current terminal.
-`renorm manage --direct` runs the UI in the current terminal.
+Manager is a standalone terminal maintenance tool. Open it from any terminal
+with `renorm manage`; it does not require a workspace, Zellij, tmux, Neovim,
+Git, Node or any optional Core dependency. There is no workspace shortcut,
+floating Manager pane, per-workspace instance or Manager single-instance lock.
+Multiple Managers may be opened and may stage drafts simultaneously.
+
+Manager only needs a compatible Python with standard library and curses,
+a terminal, the application files and readable configuration, installation and
+platform activity evidence. Missing dependencies mark the affected feature or
+package unavailable without preventing the interface from opening. An invalid
+explicit Python path may still enter the allowed maintenance view with a
+compatible maintenance interpreter, without writing that fallback back to the
+configuration.
 
 | Page | Purpose |
 | --- | --- |
-| Overview | Installation, Python runtime, storage and attention items |
-| Features | Enable or disable features and language components independently |
-| Packages | Inspect providers, versions, compatibility and activation; manage owned Private tools |
-| Maintenance | Diagnostics (including Validate All Installations), Find Duplicates, Clean Up and Installation |
+| Overview | Installation, Python runtime and derived attention reminders |
+| Packages | Inspect configured Providers, observed installations, versions and availability |
+| Maintenance | Validate All, personal restore, Clean Up and Application Upgrade |
 
-**Overview** separates installation and Python Runtime summaries, storage bars
-for runtime components, caches and shared releases, and attention items. Long
-paths and the full revision are available in the detail view. Profiles show
-the provisioning preset.
+**Overview** shows deployment information, the effective Python runtime and
+maintenance fallback warnings. Its switch reminder appears only when the
+configured Provider is unavailable and the other Provider is independently
+verified compatible; it never switches Providers automatically. When both
+Providers are unavailable there is no reminder claiming a usable alternative.
 
-**Features** groups Language Support, Preview & Documents and Integrations.
-Language rows are collapsed by default with three-state checkboxes; Enter
-expands one, Space enables or disables the whole language, and expanded
-Language Server, Formatter, Linter and Compiler rows can be changed independently.
-Each row shows `Off`, `Available`, `Unavailable` with a reason, `Not checked`
-or `Checking` as appropriate. A feature can be On yet Unavailable because a
-dependency is missing.
+Overview shows how many required tools are compatible. It lists affected
+features and languages with the missing, incompatible or unchecked tools. See [Settings](#settings) for automatic language services.
+Opening Manager and pressing `r` automatically check required tools that lack
+a reusable result for the current environment. **Not checked** means the check
+is incomplete. An unused installation may stay in that state. **Uninstalled**
+means the selected provider has no installation.
 
-**Packages** shows Package, Provider, Status and Version with a fixed table
-header. The Provider column is the configured Private or Shared provider.
-Status is `Compatible`, `Incompatible`, `Uninstalled`, `Not checked`,
-`Activation pending`, `Unsupported` or a similar concrete state; use `s` to
-cycle the status filter. Open an item to see both providers independently with
-compatibility, version, path, provenance, ownership and the active execution
-binding. A compatible configured provider without a usable binding reports
-`Activation pending`; use **Review & Apply** to activate it. Switching to a new
-Shared provider requires a compatible Shared installation before review, while
-Private requires a supported Private backend. **Install Private**,
-**Uninstall Private**, **Repair**, **Redeploy**, **Remove Copy**, **Activate**
-and **Validate providers** act only on eligible Private or configured-provider
-installations. Redeploy refreshes a Private release through the package repair
-planner using inventory freshness evidence without modifying Shared software or
-unrelated packages. A compatible alternative provider may be offered as a
-switch action. Shared tools are managed externally; install, update or reorder
-them in `PATH` and recheck. Python Runtime has its own Auto/Explicit selection.
+Choose **Maintenance → Validate All** and confirm to run compatibility checks
+again on every discovered Private and Shared installation in Packages. This
+includes additional copies on PATH and tools for disabled features. Esc stops
+further checks after the current probe. Completed checks are kept. Inspect any
+reported issues in Packages. A problem with an unused copy can coexist with a
+working selected tool. Checks leave packages, providers and switches unchanged.
 
-**Maintenance** has these secondary tabs, with **Diagnostics** selected by
-default:
+To [move your editor to another machine](installation.md#moving-your-editor-to-another-machine),
+open **Maintenance → Restore personal extensions**. Review plugins and personal
+language tools separately. You can cancel before downloading, or retry after
+a partial failure. Use `:messages` for details and `:qa` to return to Manager.
 
-- **Diagnostics** reports runtime, ownership, validation, configured-provider
-  and unfinished transaction problems; **Validate All Installations** rechecks
-  every discovered installation, including inactive and optional packages,
-  without changing configuration or providers. **Validate Runtime** refreshes
-  validation of configured dependencies and execution bindings. A genuine
-  runtime lock mismatch reports the existing `renorm manage install` command.
-  Unfinished package transactions remain visible with journal, token and backup
-  paths; Manager does not offer an unverified automatic recovery.
-- **Find Duplicates** shows the same package details as Packages and can
-  validate every discovered copy.
-- **Clean Up** separates disposable resources, inactive Private copies and
-  unused Private packages. Disposable resources start selected; package copies
-  never do. In-use packages, pending transactions, unverifiable ownership
-  evidence and Shared installations are protected.
-- **Installation** is a static information page showing deployment information
-  and the shared external-terminal guidance with **Upgrade** and **Uninstall**
-  descriptions and commands. Upgrade covers the default latest stable release,
-  `--version VERSION` for compatible upgrades and downgrades, `--archive PATH`
-  for local archives, and `--dry-run`. Uninstall covers the default full removal
-  and `--keep-config`. Application switching and uninstall run from an external
-  terminal after closing active workspaces and persistent terminals.
+**Packages** lists observed packages and Python Runtime with configured
+Provider, evidence status and version. With multiple Shared copies the first
+copy on PATH determines both status and version, even if a later copy is
+compatible. Open details to compare the paths. Space stages a supported Provider change
+for the selected package. Enter opens package details with configured and
+observed Providers, versions, locations, ownership, usage, dependencies and
+the installation operations eligible for the current Private record:
+**Install Private** for a target without a record (including a dedicated
+residual directory), **Repair** for a recorded broken installation, and
+**Uninstall Private** for a recorded or residual dedicated installation.
+Pending and unsafe-path installations are not offered automatic changes.
+Each action opens the same reviewed plan as the CLI: the complete plan,
+selected targets, Additional Installations with name, version/source,
+installation type, reason and dependency chain, plus Package Uninstall
+warnings derived from actual post-removal availability. The review is the
+confirmation screen; applying takes the common maintenance lock, rechecks the
+plan fingerprint and either commits or rejects the stale confirmation for a
+new review. Failure returns to the real records and configuration, never an
+optimistic UI state. Shared tools are managed externally; change their Provider
+or prepare them in `PATH` and refresh.
 
-Configuration changes are staged. Use the visible **Review & Apply** action or
-press `a` to inspect a structured summary of enabled/disabled features,
-provider changes, installs, removals and Python changes. The full install plan
-remains available from the review page. Applying rechecks the configuration
-snapshot and reconstructs the plan under the maintenance lock; if the plan
-changed, Manager asks for review again instead of applying a different plan.
-Language component changes are bound when the workspace editor starts: close
-and reopen existing workspaces to load them; detach and reconnect is not enough.
-Preview feature gates are read on demand, so preview-only changes do not
-require a workspace restart.
+**Maintenance** shows deployment details and preserved unfinished installation
+transaction evidence. **Clean Up** lists disposable resources (initially
+selected) and unrecorded Private residual directories (never initially
+selected) from the shared Clean plan. Space toggles a selectable item; choose
+**Review selected cleanup** to inspect the exact plan and apply it under the
+same lock and revalidation as `renorm manage clean`. Recorded installations,
+pending or unverifiable evidence, unsafe paths, external Shared software and
+`PATH` files remain protected.
 
-Keys: Up/Down or `j`/`k` move, Enter opens or activates, Space toggles or cycles
-a staged provider, `1`–`4` open the primary pages, `i` shows details, `r`
-reloads, `/` searches, `s` cycles the package status filter, `p` in Packages
-opens the configured Provider actions, `o` shows the last operation output, `a`
-reviews staged changes, Tab/Shift-Tab switch secondary tabs, Esc cancels or
-returns, `q` quits, and `?` shows key help. Mouse clicks and the wheel also
-work.
+**Application Upgrade** accepts an application archive path (with its
+`.sha256` sidecar), a release version, or an empty target for the latest stable
+GitHub Release. Only choose local archives from sources you trust. **Review
+Upgrade** verifies the package and runs its upgrade code to show
+the complete shared upgrade plan, including Maintained installations and
+reuse, Additional Installations such as upgrade-added Core with type/reason/
+chain, Removed Catalog dependencies and New Optional dependencies. Confirming
+applies through the same staged transaction and lock as the CLI; configuration,
+target artifact identity or Catalog drift after review invalidates the old
+confirmation. The target artifact must pass the same persisted-format
+compatibility check as the CLI before planning or applying. After a successful
+upgrade Manager cleans its temporary verification source, ends the current
+Manager process and prints a message asking you to reopen `renorm manage`
+instead of hot-switching in the old process. Failures keep the existing error
+page and reload real records. The temporary verification source is removed when
+review ends or Manager exits.
+
+Manager stages Provider and Python selections. Press `a` to review them. Changing a Provider to an unavailable Core target shows a red
+warning that new workspaces may not start; an unavailable Optional target shows
+a yellow warning that dependent features will be unavailable. Both are shown
+even when both Providers are unavailable, and explicit confirmation still saves
+the complete configuration only. Each draft keeps the configuration snapshot captured when it was loaded; review
+and apply compare that snapshot with the file on disk and reject a stale draft
+with `ConfigChanged` if another Manager or Settings saved first. Press `r` to reload.
+Your draft survives a refresh if the saved configuration is unchanged.
+If another window saved changes, choose **Keep draft** (default) to cancel
+the reload or **Discard and reload** to use the saved version. A stale draft
+cannot overwrite the newer configuration. A refresh failure keeps
+the previous state and error evidence for repair; no partial snapshot is
+adopted. Applying takes the common maintenance lock, requires no active
+protected runtime, compares the original configuration snapshot and Python
+validation, and rejects stale drafts from another review. No packages are
+installed, repaired, removed or switched by a configuration save. Repeating the
+same values is a no-op.
+
+Use `1`–`3` to preview Overview, Packages and Maintenance. Enter or click to
+open a page. Up/Down or `j`/`k` move, PgUp/PgDn/Home/End scroll. In Packages,
+Space cycles the staged Provider, `/` filters the list and Enter opens details.
+Press `a` to review your draft, `r` to reload, `?` for help, Esc to return or
+cancel and `q` to quit. While editing the Upgrade target,
+Enter/Esc finishes editing and printable text (including Unicode clusters)
+edits the target.
 
 ## Settings
 
-Open `renorm settings` or use workspace shortcut `,`. Appearance, Editor and
-Preview settings are available inside and outside workspaces; inside a workspace
-Settings opens in a floating pane. Stored preferences live in
-`${XDG_CONFIG_HOME:-$HOME/.config}/renormterm/settings.json`.
+Open `renorm settings` or use workspace shortcut `,` for a floating pane.
+Preferences live in `${XDG_CONFIG_HOME:-$HOME/.config}/renormterm/settings.json`.
+
+Language switches save in `config.json` next to that file. Changes apply to
+running workspace editors, including other projects. If an editor cannot
+apply a change, Settings reports it. Reopen that workspace to pick up the
+saved choice. Manager still requires idle workspaces and persistent terminals
+for package or provider changes.
+**On** allows the built-in service to start when its tools are available. See **Manager → Overview**
+for problems and **Packages** for installation choices. Changing a switch
+leaves packages, providers and your personal Lua untouched.
 
 - **Appearance** sets the global Theme (Dark or Light). Theme is a saved
   preference and takes effect when a workspace is reopened; detaching and
@@ -483,20 +538,79 @@ Settings opens in a floating pane. Stored preferences live in
   preference.
 - **Editor** controls Tab icons and Temporary file tabs. Tab icon changes apply
   immediately to the originating workspace. Disabling temporary file tabs
-  promotes any open temporary tab.
-- **Preview** sets default preview methods per format and Typst live-preview
-  refresh (`On change` or `On save`). Restore all defaults resets stored
-  settings after confirmation.
+  promotes any open temporary tab. Reopen the file tree to apply Follow
+  current file (off), Show hidden files (off) and Show gitignored files
+  (on). Temporary tree toggles leave these defaults and searches unchanged.
+- **Preview** sets per-format methods under **Preview defaults** and
+  Typst live refresh under
+  **Refresh behavior** (`On change` or `On save`).
+- **Workspace** sets the global prefix for the next connection. Choose
+  Ctrl-r, Ctrl-g, Ctrl-b or F8. Other clients keep their own keys. Choosing
+  F8 frees Ctrl-r for redo, Insert-mode registers and shell history.
+  Shortcut hint delay controls both Space and workspace menus. Choose
+  0, 250 (default), 500 or 1000 ms. Commands run immediately. Restart the
+  workspace to apply a new delay. Reconnecting keeps the current delay.
+- **Languages** controls built-in services that start automatically when
+  opening or saving files. Enter or click expands a language. Space on its
+  heading toggles available items together. **Mixed** means only some are
+  enabled. Space on a mixed group enables the remaining available items.
+  Python's Ruff checks can run even with Pyright off. Formatting through a
+  language server requires that server to be running.
 
-Use Up/Down, Enter, Left/Right or Space to change values, `1`/`2`/`3` for
-sections, `r` to reset the current setting, `R` to open reset choices for the
-current setting, section or all settings, Esc to return to navigation, and `q`
-to close.
+Settings checks tools in the background on open and on `r`. With a workspace
+or persistent terminal active, it uses the current verified tool set. Otherwise
+it checks the selected installations and reuses valid results.
 
-Persisted settings and `local.lua` overrides remain distinct. A setting
-overridden in `local.lua` is shown read-only with an override note. See
-[local settings](installation.md#local-settings) for customization and
-migration details.
+- Built-in language servers attach to open files or stop when you toggle them.
+  Turning off Typst editing keeps Tinymist until live previews, pending exports
+  and synchronization finish. Turn it back on to keep editing support.
+- The starter Markdown and LaTeX checks follow the new choice on the next
+  file entry or save. Turning them off also clears their diagnostics. Older
+  personal `plugins.lua` files may still read these switches only at startup.
+  Compare the nvim-lint section with the [starter](../config/nvim/starter/plugins.lua)
+  to adopt the live behavior. Custom servers and plugins follow your Lua.
+
+Dimmed items keep their saved preference through group changes and resets.
+Expand to see the reason. Check missing tools in **Manager → Packages**.
+For a persistent **Not checked**, try **Maintenance → Validate All**.
+
+**Packages → Language Tools** groups servers, formatters and linters, and
+the Typst integration. Ruff appears once, under formatters and linters. Customize or replace
+ordinary servers in [editor/tools.lua](installation.md#plugins-and-language-tools).
+Personal servers have their own startup rules. Tinymist is reserved for Typst
+preview and navigation. Run `:checkhealth vim.lsp` in a source file to see which
+clients actually attached.
+
+Viewers, Git and GitHub integrations, persistent terminals, formatting and
+compilation run on demand. A persistent terminal can keep running after you
+leave it. Earlier explicit choices for these features are preserved. If you
+previously disabled PDF preview or Typst compilation, close workspaces and
+persistent terminals and restore just the setting you need on an existing
+installation. These commands leave packages untouched.
+
+```sh
+renorm manage install --feature pdf_preview=on
+renorm manage install --component typst:compiler=on
+```
+
+Use `1`–`5` to choose a section, Up/Down to select a row, and Left/Right or
+Space to change values. Press `r` to reload preferences, switches and tool
+status. Use `R` to reset the current setting or choose a wider reset. Section resets affect only the selected type of setting. Resetting
+all preferences preserves built-in switches. Esc returns to navigation and
+`q` closes Settings.
+
+In **Editor**, the **Personal configuration** section opens `init.lua`,
+`plugins.lua`, `tools.lua` or the directory. **Plugin manager** opens
+`:Lazy` for your personal plugins. In a workspace close the menu to use the
+existing editor. Outside a workspace, file shortcuts open a clean Neovim
+for repair. Plugin manager loads your trusted personal plugin declarations.
+Use `:qa` to return to Settings. These shortcuts also appear in Manager Overview.
+Restart the workspace to load changes. Resetting preferences in `settings.json`
+leaves your personal files intact. See [editor configuration layers](installation.md#editor-configuration-layers)
+for examples and recovery. To change pairing or completion, edit `plugins.lua`.
+To add a language server, edit `tools.lua`. See [plugins and language tools](installation.md#plugins-and-language-tools)
+and [external tool configuration](installation.md#public-external-tool-configuration)
+for language tool settings.
 
 Zellij draws a native frame around tiled panes: the focused pane uses the
 RenormTerm cyan accent and inactive panes a low-contrast gray. The frame palette
@@ -514,6 +628,7 @@ refresh validation, and `renorm manage clean --dry-run` to review cleanup.
 `renorm manage deps` inspects provider sources, duplicates, unused Private
 tools and Mason ownership; add `--json` for scripts. `renorm manage python`
 shows discovered interpreters, compatibility, stability and the effective
-runtime. Application upgrades and package refresh use their existing reviewed
-lifecycle paths; see the [installation guide](installation.md) for detailed
-commands and uninstall behavior.
+runtime. Application upgrades and package operations use the shared reviewed
+plan and durable transaction lifecycle; see the
+[installation guide](installation.md) for detailed commands and uninstall
+behavior.

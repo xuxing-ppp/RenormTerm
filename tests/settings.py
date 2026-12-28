@@ -80,6 +80,8 @@ class SettingsTests(unittest.TestCase):
         self.assertEqual(renorm_settings.defaults(), {
             "menu_theme": "dark", "tab_icons": True,
             "temporary_file_tabs": True, "typst_save_only": False,
+            "tree_follow": False, "tree_hidden": False, "tree_ignored": True,
+            "workspace_prefix": "Ctrl+r", "hint_delay": 250,
         })
         self.assertEqual(data, {"version": 1})
         self.assertFalse((self.config / "settings.json").exists())
@@ -241,58 +243,23 @@ class FakePrompt:
 class FakeWorkspace:
     """Stateful editor stand-in for runtime Settings checks."""
 
-    def __init__(self, config, *, icons=True, typst=False, icons_override=False,
-                 typst_override=False, editor_failure=False,
-                 ignore_icons_apply=False):
+    def __init__(self, config, *, icons=True, typst=False, editor_failure=False):
         self.config = Path(config)
         self.icons = icons
         self.typst = typst
-        self.icons_override = icons_override
-        self.typst_override = typst_override
         self.editor_failure = editor_failure
-        self.ignore_icons_apply = ignore_icons_apply
         self.calls = []
 
     def origin(self):
         return "renormterm-abcdef012345"
 
-    def state(self):
-        data, status = renorm_settings.read(self.config, ROOT)
-        if self.icons_override:
-            icon_source = "local.lua"
-        elif status != "ok":
-            icon_source = "unavailable"
-        elif "tab_icons" in data:
-            icon_source = "store"
-        else:
-            icon_source = "default"
-        if self.typst_override:
-            typst_source = "local.lua"
-        elif status != "ok":
-            typst_source = "unavailable"
-        elif "typst_save_only" in data:
-            typst_source = "store"
-        else:
-            typst_source = "default"
-        return {
-            "tab_icons": {"value": self.icons,
-                          "stored": bool(data.get("tab_icons", True)),
-                          "source": icon_source},
-            "typst_save_only": {"value": self.typst,
-                                "stored": bool(data.get("typst_save_only", False)),
-                                "source": typst_source},
-        }
-
     def editor(self, _session, expression):
         self.calls.append(expression)
         if self.editor_failure:
             return None
-        if "effective" in expression:
-            return json.dumps(self.state())
         match = re.search(r"apply_tab_icons\((true|false)\)", expression)
         if match:
-            if not self.ignore_icons_apply:
-                self.icons = match.group(1) == "true"
+            self.icons = match.group(1) == "true"
             return "1"
         return "1"
 
@@ -309,12 +276,12 @@ class SettingsUITests(unittest.TestCase):
     def app(self):
         manager = SimpleNamespace(origin=lambda: None, editor=lambda *args: None)
         return SimpleNamespace(CONFIG=self.config, STATE=self.state, ROOT=ROOT,
-                               manager=lambda: manager)
+                               host=SimpleNamespace(DARWIN=False), manager=lambda: manager)
 
     def workspace(self, **kwargs):
         fake = FakeWorkspace(self.config, **kwargs)
         app = SimpleNamespace(CONFIG=self.config, STATE=self.state, ROOT=ROOT,
-                              manager=lambda: fake)
+                              host=SimpleNamespace(DARWIN=True), manager=lambda: fake)
         return fake, app
 
     def test_rows_cover_the_fixed_sections(self):
@@ -322,32 +289,93 @@ class SettingsUITests(unittest.TestCase):
         self.assertEqual(len(ui.rows()), 1)
         ui.section = 1
         self.assertEqual([row["kind"] for row in ui.rows()],
-                         ["tab_icons", "temporary_file_tabs"])
+                         ["tab_icons", "temporary_file_tabs", "tree_follow", "tree_hidden", "tree_ignored"]
+                         + ["personal"] * 5)
         ui.section = 2
         rows = ui.rows()
-        self.assertEqual(len(rows), len(EXPECTED) + 1)
+        self.assertEqual(sum(row["kind"] == "preview" for row in rows), len(EXPECTED))
+        self.assertFalse(any(row["kind"] == "feature" for row in rows))
         self.assertEqual(rows[-1]["kind"], "typst_save_only")
         self.assertIn(".docx  Word document", [row.get("label") for row in rows])
 
-    def test_remote_override_marks_only_that_row_read_only(self):
-        manager = SimpleNamespace(
-            origin=lambda: "renormterm-abcdef012345",
-            editor=lambda *args: json.dumps({
-                "tab_icons": {"value": True, "stored": False, "source": "local.lua"},
-                "typst_save_only": {"value": False, "stored": False, "source": "default"},
-            }))
-        app = SimpleNamespace(CONFIG=self.config, STATE=self.state, ROOT=ROOT,
-                              manager=lambda: manager)
+    def test_checking_is_visible_without_showing_unverified_counts(self):
+        ui = renorm_settings_ui.SettingsUI(self.app())
+        ui._checking = mock.Mock()
+        for section in ("1", "5"):
+            ui._handle(section)
+            ui.prompt = FakePrompt(height=16, width=48)
+            ui._draw()
+            output = " ".join(line[2] for line in ui.prompt.lines)
+            self.assertIn("Checking language tools", output)
+            self.assertNotIn("Not checked", output)
+            self.assertNotIn("2/2 on", output)
+
+    def test_workspace_languages_apply_and_expand_on_click(self):
+        fake, app = self.workspace()
         ui = renorm_settings_ui.SettingsUI(app)
-        ui.section = 1
-        rows = ui.rows()
-        self.assertTrue(rows[0]["readonly"])
-        self.assertIn("local.lua", rows[0]["note"])
-        self.assertFalse(rows[1]["readonly"])
-        self.assertEqual(rows[0]["value"], "on")
-        ui._reset_current()
-        self.assertFalse((self.config / "settings.json").exists())
-        self.assertEqual(ui.notice_role, "warning")
+        ui._handle("3")
+        self.assertEqual(len(renorm_settings_ui.SECTIONS), 5)
+        self.assertEqual(ui.rows()[0]["kind"], "preview")
+        ui._handle("5")
+        ui.prompt = FakePrompt(height=16, width=48)
+        ui._draw()
+        hit = ui.hits[len(renorm_settings_ui.SECTIONS)]
+        ui.mouse = SimpleNamespace(getmouse=lambda: (
+            0, hit[2], hit[0], 0, renorm_settings_ui.curses.BUTTON1_CLICKED))
+        ui._mouse()
+        self.assertEqual(ui.rows()[1]["role"], "lsp")
+        ui._handle("j")
+        with mock.patch.object(renorm_settings_ui.renorm_manager, "save_language_settings",
+                               return_value=([], [], True)) as save:
+            ui._handle(" ")
+            save.assert_called_once_with(app, {("python", "lsp"): False}, None, workspace=fake.origin())
+        self.assertIn("updated", ui.notice)
+        self.assertFalse((self.config / "config.json").exists())
+        self.assertFalse(fake.calls)
+
+    def test_invalid_config_keeps_switches_read_only_and_preserves_preferences(self):
+        path = self.config / "config.json"
+        path.write_text('{"version":2}')
+        ui = renorm_settings_ui.SettingsUI(self.app())
+        ui._handle("5")
+        self.assertTrue(ui.switch_error)
+        self.assertFalse(ui.rows())
+        ui._handle(" ")
+        ui._handle("3")
+        self.assertFalse(any(row["kind"] == "feature" for row in ui.rows()))
+        ui._handle("1")
+        ui._handle(" ")
+        self.assertEqual(ui.theme(), "light")
+        self.assertEqual(path.read_text(), '{"version":2}')
+
+    def test_workspace_and_tree_settings(self):
+        ui = renorm_settings_ui.SettingsUI(self.app())
+        ui._handle("4")
+        self.assertEqual((ui.focus, ui.section), ("content", 3))
+        self.assertEqual([r["value"] for r in ui.rows()], ["Ctrl+r", 250])
+        ui._handle(" ")
+        ui._handle("j")
+        ui._change(ui.rows()[1], -1)
+        self.assertEqual(ui.data, {"version": 1, "workspace_prefix": "Ctrl+g", "hint_delay": 0})
+        ui._handle("r")
+        self.assertEqual(ui.data["hint_delay"], 0)
+        ui.prompt = mock.Mock()
+        ui.prompt.confirm.return_value = "current"
+        ui._handle("R")
+        self.assertNotIn("hint_delay", ui.data)
+        ui._handle("2")
+        for row in ui.rows()[2:]:
+            ui._change(row)
+        self.assertEqual([ui.data[k] for k in ("tree_hidden", "tree_follow", "tree_ignored")], [True, True, False])
+        ui._reset_section()
+        self.assertEqual(ui.data, {"version": 1, "workspace_prefix": "Ctrl+g"})
+        ui._handle("4")
+        ui._reset_section()
+        self.assertEqual(ui.data, {"version": 1})
+        for key, value in (("hint_delay", False), ("hint_delay", 10), ("hint_delay", 250.0),
+                           ("workspace_prefix", "Space"), ("tree_ignored", "off")):
+            with self.assertRaises(renorm_settings.SettingsError):
+                renorm_settings.validate({"version": 1, key: value})
 
     def test_theme_write_persists_without_runtime_changes(self):
         fake, app = self.workspace()
@@ -417,32 +445,14 @@ class SettingsUITests(unittest.TestCase):
         fake, app = self.workspace(icons=False)
         ui = renorm_settings_ui.SettingsUI(app)
         ui._reset_all()
-        self.assertEqual(ui.notice, "All settings reset")
+        self.assertEqual(ui.notice, "All preferences reset")
         self.assertTrue(fake.icons)
-
-    def test_reset_all_keeps_theme_notice_with_icon_failure(self):
-        renorm_settings.set_value(self.config, ROOT, "menu_theme", "light")
-        renorm_settings.set_value(self.config, ROOT, "tab_icons", False)
-        fake, app = self.workspace(icons=False, ignore_icons_apply=True)
-        ui = renorm_settings_ui.SettingsUI(app)
-        ui._reset_all()
-        self.assertIn(renorm_settings_ui.THEME_NOTICE, ui.notice)
-        self.assertIn("editor did not apply it", ui.notice)
-        self.assertFalse(fake.icons)
-        self.assertEqual(ui.notice_role, "warning")
-
-    def test_reset_all_reports_icon_override(self):
-        renorm_settings.set_value(self.config, ROOT, "tab_icons", False)
-        fake, app = self.workspace(icons=False, icons_override=True)
-        ui = renorm_settings_ui.SettingsUI(app)
-        ui._reset_all()
-        self.assertEqual(ui.notice, "All settings reset; active overrides still apply.")
 
     def test_workspace_writes_use_the_existing_editor_rpc(self):
         fake, app = self.workspace(icons=True)
         ui = renorm_settings_ui.SettingsUI(app)
         ui.section = 1
-        icons, tabs = ui.rows()
+        icons, tabs = ui.rows()[:2]
         ui._save(icons, "off")
         self.assertFalse(fake.icons)
         ui._save(tabs, "off")
@@ -451,7 +461,43 @@ class SettingsUITests(unittest.TestCase):
         self.assertTrue(any("apply_tab_icons(false)" in call for call in fake.calls))
         self.assertTrue(any("promote_all()" in call for call in fake.calls))
 
-    def test_reset_applies_default_tab_icons_without_an_override(self):
+    def test_personal_action_reuses_editor_and_does_not_save_or_reset(self):
+        fake, app = self.workspace()
+        ui = renorm_settings_ui.SettingsUI(app)
+        ui.prompt = mock.Mock()
+        ui._handle("2")
+        for i, row in enumerate(ui.rows()):
+            if row["kind"] == "personal":
+                ui._select_row(i)
+        self.assertEqual(len(fake.calls), 5)
+        for choice, expression in zip(("file", "plugins", "tools", "lazy", "directory"), fake.calls):
+            self.assertIn(f"open('{choice}')", expression)
+        ui._handle("\n")
+        self.assertIn("open('directory')", fake.calls[-1])
+        ui._handle("r")
+        self.assertFalse((self.config / "settings.json").exists())
+
+    def test_personal_action_shows_path_if_workspace_editor_is_unavailable(self):
+        fake, app = self.workspace(editor_failure=True)
+        prompt = mock.Mock()
+        prompt.choose.return_value = "file"
+        renorm_settings_ui.personal_configuration(app, prompt)
+        self.assertIn(str(self.config / "editor/init.lua"), prompt.confirm.call_args.args[0])
+        self.assertEqual(len(fake.calls), 1)
+
+    def test_standalone_repair_restores_menu_on_failure(self):
+        app = self.app()
+        app.standalone_nvim = mock.Mock(side_effect=RuntimeError("Unavailable"))
+        prompt = mock.Mock()
+        prompt.choose.return_value = "directory"
+        with mock.patch.object(renorm_settings_ui, "curses") as terminal:
+            renorm_settings_ui.personal_configuration(app, prompt)
+        app.standalone_nvim.assert_called_once_with(config_path=self.config / "editor")
+        terminal.reset_prog_mode.assert_called_once()
+        self.assertEqual(prompt.mouse.enable.call_args_list, [mock.call(False), mock.call(True)])
+        self.assertIn("Unavailable", prompt.confirm.call_args.args[0])
+
+    def test_reset_applies_default_tab_icons(self):
         renorm_settings.set_value(self.config, ROOT, "tab_icons", False)
         fake, app = self.workspace(icons=False)
         ui = renorm_settings_ui.SettingsUI(app)
@@ -468,7 +514,7 @@ class SettingsUITests(unittest.TestCase):
         ui.section = 1
         ui._save(ui.rows()[0], "off")
         self.assertFalse(renorm_settings.read(self.config, ROOT)[0]["tab_icons"])
-        self.assertIn("could not be verified", ui.notice)
+        self.assertEqual(ui.notice, "Saved; the running editor could not apply tab icons.")
         self.assertEqual(ui.notice_role, "warning")
 
     def test_keyboard_navigation_matches_manager(self):
@@ -523,9 +569,28 @@ class SettingsUITests(unittest.TestCase):
         ui._mouse()
         self.assertFalse(renorm_settings.read(self.config, ROOT)[0]["tab_icons"])
 
+    def test_preview_groups_are_not_selectable_and_scroll_with_the_selection(self):
+        ui = renorm_settings_ui.SettingsUI(self.app())
+        ui._handle("3")
+        rows = ui.rows()
+        self.assertEqual([row["heading"] for row in rows if row.get("heading")],
+                         ["Preview defaults", "Refresh behavior"])
+        for width in (48, 82):
+            for index, row in enumerate(rows):
+                ui.prompt = FakePrompt(height=12, width=width)
+                ui.row = index
+                ui._draw()
+                headers = {y for y, x, text, role in ui.prompt.lines
+                           if text in ("Preview defaults", "Refresh behavior")}
+                for hit in ui.hits[len(renorm_settings_ui.SECTIONS):]:
+                    self.assertNotIn(hit[0], headers)
+                    self.assertLess(hit[0], ui.prompt.height - 3)
+                self.assertTrue(any(role == "selected" and text.startswith("› ")
+                                    for y, x, text, role in ui.prompt.lines))
+
     def test_draw_is_direct_and_mouse_targets_exist(self):
         ui = renorm_settings_ui.SettingsUI(self.app())
-        for section in range(3):
+        for section in range(len(renorm_settings_ui.SECTIONS)):
             ui.prompt = FakePrompt(height=40)
             ui.section = section
             ui.row = 0
@@ -602,6 +667,12 @@ class SettingsUITests(unittest.TestCase):
             time.sleep(0.2)
             pid, _ = os.waitpid(child, os.WNOHANG)
             self.assertEqual(pid, 0, "Esc closed Settings at the top level")
+            os.write(fd, b"5\n")
+            deadline = time.monotonic() + 5
+            while b"Language server (LSP)" not in output and time.monotonic() < deadline:
+                if select.select([fd], [], [], 0.2)[0]:
+                    output += os.read(fd, 65536)
+            self.assertIn(b"Language server (LSP)", output)
             os.write(fd, b"q")
             deadline = time.monotonic() + 5
             while time.monotonic() < deadline:

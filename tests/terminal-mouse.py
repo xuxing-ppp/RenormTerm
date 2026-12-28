@@ -88,12 +88,16 @@ class Nvim:
         wrapper.write_text(f"#!/bin/sh\nexec {sys.executable} {probe}\n")
         wrapper.chmod(stat.S_IRWXU)
         (self.dir / "ws").mkdir()
+        # The standalone probe has no execution plan. Never use the caller's.
         env = {key: value for key, value in os.environ.items()
-               if not key.startswith(("TMUX", "ZELLIJ_", "NVIM_LISTEN_")) and key not in ("NVIM", "ZELLIJ", "RENORM_ENTRY")}
+               if not key.startswith(("TMUX", "ZELLIJ_", "NVIM_LISTEN_"))
+               and key not in ("NVIM", "ZELLIJ", "RENORM_ENTRY", "RENORM_STATE", "RENORM_PLAN")}
         env.update({
+            # This PTY records output but cannot answer terminal color queries.
+            "NVIM_NOTTYFAST": "1",
             "TERM": "xterm-256color", "NVIM_APPNAME": "renormterm/nvim",
             "RENORM_ROOT": str(ROOT), "RENORM_CONFIG": str(ROOT / "config/nvim"),
-            "RENORM_DATA": str(RUNTIME), "RENORM_STATE": str(self.dir / "state"),
+            "RENORM_DATA": str(RUNTIME),
             "RENORM_CACHE": str(self.dir / "cache"), "RENORM_WORKSPACE": "renormterm-mouse-test",
             "RENORM_WORKSPACE_STATE": str(self.dir / "ws"), "RENORM_PROJECT_ROOT": str(self.dir),
             "RENORM_PYTHON": sys.executable, "SHELL": str(wrapper),

@@ -19,7 +19,7 @@ outside RenormTerm; place a compatible installation in `PATH` and recheck. See
 
 ## A document preview fails
 
-Check the relevant feature in Manager. PDF Preview uses TermPDF. Typst Static
+Check **Settings → Preview** and the tools in **Manager → Packages**. PDF Preview uses TermPDF. Typst Static
 Preview uses the Typst CLI and TermPDF. Typst Live Preview uses Tinymist and
 TermPDF. Extended Document Preview uses Pandoc 3.8.3 or newer with the `docx`,
 `pptx`, `xlsx` and `typst` readers; converted PDF output also uses the Typst
@@ -78,7 +78,7 @@ finishes, exit that shell and open a new one.
 
 Reconnect to the same host and run `renorm` with the same project path.
 Use `w d` to disconnect deliberately while keeping the Workspace running.
-With multiple clients, use Ctrl-r or enabled F8 before `w d` on the
+With multiple clients, use your workspace prefix before `w d` on the
 connection you want to detach.
 A forwarded agent socket can expire with the originating connection.
 Recreated shells use the connection described in
@@ -97,7 +97,7 @@ end when the host reboots.
 
 On Ubuntu, run `renorm manage graphics-check` from the SSH shell to try PDF and
 Kitty image previews in disposable Zellij and XDG directories. Exit with
-Ctrl-r followed by `w c`, or close the client. To inspect abandoned runs,
+your prefix (default Ctrl-r) followed by `w c`, or close the client. To inspect abandoned runs,
 use `renorm manage test-reap --dry-run`, then `renorm manage test-reap` to remove them.
 Active tests are skipped. On macOS, open a
 [preview inside the workspace](user-guide.md#document-previews).
@@ -120,8 +120,9 @@ workspace, close workspaces and persistent tasks before retrying.
 ## An upgrade or uninstall was interrupted
 
 Rerun the same reviewed operation with the same artifact. Recovery uses the
-activation evidence and deployment manifest to finish the switch or restore the
-previous application and runtime automatically. Do not delete links, version
+durable installation transaction journal and deployment manifest to finish the
+switch or restore the previous application, runtime, configuration and records
+automatically. Do not delete links, version
 directories or the Clean journal by hand. If the deployment entry point is gone after an
 uninstall, run `renorm manage clean` from a trusted checkout or another copy
 with the same HOME and XDG paths. See
@@ -171,9 +172,8 @@ removing it manually.
 
 RenormTerm rejects existing data in an older format instead of modifying or
 converting it. Save work, stop all workspaces and persistent terminals, and
-follow [Upgrading from v0.1.0](installation.md#upgrading-from-v010). Follow the
-[upgrade from v0.1.0](installation.md#upgrading-from-v010) steps to move or
-remove incompatible records before installing the current release. Do not
+follow [Upgrading from earlier releases](installation.md#upgrading-from-earlier-releases).
+For v0.1.0, v0.2.0 and v0.2.1, back up personal files before uninstalling. Do not
 delete entire XDG configuration, state or data directories.
 
 ## CUDA completion and GPU tests

@@ -11,10 +11,11 @@ import subprocess as sp
 import sys
 import tempfile
 import time
-from types import SimpleNamespace
 
+import renorm_activity
 import renorm_managed
-from renorm_manage import Manager, command, dependency_preflight
+import renorm_process as process_state
+from renorm_manage import Manager, command
 
 
 SHELL_ENV = ("PATH", "VIRTUAL_ENV", "CONDA_PREFIX", "CONDA_DEFAULT_ENV", "CONDA_SHLVL",
@@ -33,22 +34,7 @@ class DarwinManager(Manager):
 
     @cached_property
     def boot(self):
-        result = command(["/usr/sbin/sysctl", "-n", "kern.bootsessionuuid"])
-        result.check_returncode()
-        value = result.stdout.strip()
-        if not value:
-            raise RuntimeError("Could not identify the current macOS boot")
-        return value
-
-    @staticmethod
-    def client_process(pid):
-        result = command(["/bin/ps", "-p", str(pid), "-o", "state=", "-o", "lstart="],
-                         env=dict(os.environ, LC_ALL="C"))
-        if result.returncode == 1 and not result.stdout.strip() and not result.stderr.strip():
-            raise ProcessLookupError(pid)
-        result.check_returncode()
-        state, start = result.stdout.strip().split(maxsplit=1)
-        return SimpleNamespace(start=start, state=state[0])
+        return process_state.boot_id()
 
     def run_client(self, name):
         def disconnected(_signal, _frame):
@@ -67,31 +53,8 @@ class DarwinManager(Manager):
         return []
 
     def backend_owner(self):
-        """Return whether tmux-owner.json proves a live private backend.
-
-        ``True`` is a matching live owner, ``False`` is verified stale evidence
-        and ``None`` means ownership is pending or cannot be verified.
-        """
-        if self.socket.is_symlink():
-            return None
-        record = self.read_json(self.socket.parent / "tmux-owner.json")
-        if record is None:
-            return None if self.socket.exists() else False
-        if not isinstance(record, dict) or not record or not isinstance(record.get("boot"), str):
-            return None
-        try:
-            if record.get("boot") != self.boot:
-                return False
-            if record.get("pending"):
-                return None
-            process = self.client_process(record["pid"])
-            if process.start == record["start"] and process.state != "Z":
-                return True
-        except ProcessLookupError:
-            return False
-        except (OSError, RuntimeError, ValueError, KeyError, TypeError):
-            return None
-        return False
+        """Return whether tmux-owner.json proves a live private backend."""
+        return renorm_activity.backend_owner(self.socket)
 
     def scope(self, kind, key=None):
         if kind == "backend":
@@ -138,42 +101,32 @@ class DarwinManager(Manager):
         finally:
             os.close(fd)
 
-    def ensure_ui(self, name):
-        failure = None
+    def _prepare_ui(self, name):
         self.created = False
-        with renorm_managed.workspace_start(self.app), self.startup_lock(name):
-            try:
-                self.validation = dependency_preflight(self.app, "workspace",
-                                                       recover=False)
-            except (OSError, RuntimeError, sp.SubprocessError) as error:
-                failure = error
-            else:
-                with self.locked() as data:
-                    record = data["workspaces"][name]
-                    if record.get("operation"):
-                        raise RuntimeError("Finish the pending project operation before reopening")
-                    directory = record["path"]
-                panes = self.panes(name)
-                if panes is None:
-                    raise RuntimeError("Could not query the project session")
-                if not panes:
-                    argv, env = self.app.zellij("attach", "--create-background", name, "--",
-                                                self.entry, "_workspace_bootstrap")
-                    for key in tuple(env):
-                        if (key.startswith("ZELLIJ_") and key != "ZELLIJ_SOCKET_DIR") or key == "ZELLIJ":
-                            env.pop(key)
-                    with tempfile.TemporaryFile() as errors:
-                        result = sp.run(argv, env=env, cwd=directory, stdin=sp.DEVNULL,
-                                        stdout=sp.DEVNULL, stderr=errors, timeout=15)
-                        if result.returncode:
-                            errors.seek(0)
-                            raise RuntimeError(errors.read().decode(errors="replace").strip() or "Could not start Zellij")
-                    self.created = True
-                    self.wait_for(lambda: self.panes(name), "Project session did not initialize")
-        if failure is not None:
-            dependency_preflight(self.app, "workspace", recover=True)
-        elif self.created:
-            self.print_startup_summary()
+        with self.startup_lock(name):
+            with self.locked() as data:
+                record = data["workspaces"][name]
+                if record.get("operation"):
+                    raise RuntimeError("Finish the pending project operation before reopening")
+                directory = record["path"]
+            panes = self.panes(name)
+            if panes is None:
+                raise RuntimeError("Could not query the project session")
+            if not panes:
+                argv, env = self.app.zellij("attach", "--create-background", name, "--",
+                                            self.entry, "_workspace_bootstrap")
+                for key in tuple(env):
+                    if (key.startswith("ZELLIJ_") and key != "ZELLIJ_SOCKET_DIR") or key == "ZELLIJ":
+                        env.pop(key)
+                with tempfile.TemporaryFile() as errors:
+                    result = sp.run(argv, env=env, cwd=directory, stdin=sp.DEVNULL,
+                                    stdout=sp.DEVNULL, stderr=errors, timeout=15)
+                    if result.returncode:
+                        errors.seek(0)
+                        raise RuntimeError(errors.read().decode(errors="replace").strip() or "Could not start Zellij")
+                self.created = True
+                self.wait_for(lambda: self.panes(name), "Project session did not initialize")
+        return None
 
     @staticmethod
     def wait_for(check, message, child=None, timeout=7):
@@ -358,19 +311,6 @@ class DarwinManager(Manager):
             panes = self.panes(name)
             if panes is None:
                 raise RuntimeError("Could not verify the remaining project panes")
-            managers = self.manager_panes(panes)
-            for pane in managers:
-                result = self.zellij("--session", name, "action", "close-pane",
-                                     "--pane-id", f"terminal_{pane['id']}")
-                if result.returncode:
-                    raise RuntimeError("Could not close the RenormTerm Manager pane")
-            if managers:
-                self.wait_for(
-                    lambda: not self.manager_panes(self.panes(name) or []),
-                    "The RenormTerm Manager pane did not close")
-                panes = self.panes(name)
-                if panes is None:
-                    raise RuntimeError("Could not verify the remaining project panes")
             for tab in {pane["tab_id"] for pane in panes}:
                 group = [pane for pane in panes if pane["tab_id"] == tab]
                 if ((operation in ("stop", "forget")

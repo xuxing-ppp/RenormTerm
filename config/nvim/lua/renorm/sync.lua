@@ -352,33 +352,53 @@ local function start_reverse(current, point)
   send_highlight(current, point)
 end
 
-local function finish_reverse(point, path, line, character)
-  if reverse_point ~= point then return end
+local function current_reverse(point)
   local current = point.current
-  if not synchronization_visible(current) or not document_ready(current) then return end
-  if point.generation ~= current.sync.generation
-      or point.revision ~= current.revision then return end
+  return reverse_point == point and synchronization_visible(current) and document_ready(current)
+    and point.generation == current.sync.generation and point.revision == current.revision
+end
+
+-- Preview positions count Unicode code points, including when LSP uses UTF-16.
+local function source_position(buffer, position)
+  if type(position) ~= "table" then return end
+  local row, character = position.line or position[1], position.character or position[2]
+  if type(row) ~= "number" or row < 0 or row % 1 ~= 0 or row >= vim.api.nvim_buf_line_count(buffer)
+      or type(character) ~= "number" or character < 0 or character % 1 ~= 0 then return end
+  local text = vim.api.nvim_buf_get_lines(buffer, row, row + 1, true)[1]
+  if character > #text then return end
+  local col = vim.fn.byteidxcomp(text, character)
+  if col >= 0 then return row, col, text end
+end
+
+local function source_span(buffer, row, col, text, finish)
+  local last, limit = source_position(buffer, finish)
+  if last and (last > row or (last == row and limit > col)) then
+    return col, last, limit
+  end
+  -- Keep combining marks with their base character and clip at line boundaries.
+  local index = vim.fn.charidx(text, col)
+  local first = vim.fn.byteidx(text, math.max(0, index - 3))
+  local stop = vim.fn.byteidx(text, index + 4)
+  return first, row, stop < 0 and #text or stop
+end
+
+local function finish_reverse(point, path, start, finish)
+  if not current_reverse(point) then return end
+  local current = point.current
   local target = vim.fn.fnamemodify(path, ":p")
   if vim.fn.filereadable(target) ~= 1 then return end
   if not vim.fs.relpath(current.realroot, canonical(target)) then return end
   local editor = require("renorm.terminals").editor_window()
-  if not editor or not vim.api.nvim_win_is_valid(editor) then
-    editor = vim.api.nvim_get_current_win()
-  end
-  if not vim.api.nvim_win_is_valid(editor) then return end
+  if not editor or not vim.api.nvim_win_is_valid(editor) then return end
   local buffer = vim.fn.bufnr(target)
   if buffer == -1 then buffer = vim.fn.bufadd(target) end
   vim.fn.bufload(buffer)
+  local row, column, text = source_position(buffer, start)
+  if not row or not current_reverse(point) then return end
   vim.api.nvim_win_set_buf(editor, buffer)
   local line_count = vim.api.nvim_buf_line_count(buffer)
-  line = math.max(1, math.min(line + 1, line_count))
-  local text = vim.api.nvim_buf_get_lines(buffer, line - 1, line, false)[1] or ""
-  local column = 0
-  if character and character > 0 then
-    column = vim.str_byteindex(text, character)
-    if not column then column = #text end
-  end
-  vim.api.nvim_win_set_cursor(editor, { line, math.min(column, #text) })
+  local line = row + 1
+  vim.api.nvim_win_set_cursor(editor, { line, column })
   local ok = pcall(function()
     vim.api.nvim_win_call(editor, function() vim.cmd("normal! zv") end)
   end)
@@ -394,46 +414,49 @@ local function finish_reverse(point, path, line, character)
       -- Ctrl-E/Ctrl-Y` can move the cursor when the line is near an edge, which
       -- would land reverse navigation on a different source line.
       pcall(vim.api.nvim_win_call, editor, function()
-        vim.fn.winrestview({ topline = topline, lnum = line, col = math.min(column, #text) })
+        vim.fn.winrestview({ topline = topline, lnum = line, col = column })
       end)
     end
   end
+  if not current_reverse(point) or vim.api.nvim_win_get_buf(editor) ~= buffer then return end
+  vim.api.nvim_set_current_win(editor)
+  if not current_reverse(point) or vim.api.nvim_get_current_buf() ~= buffer then return end
+  local first, last, limit = source_span(buffer, row, column, text, finish)
   source_generation = source_generation + 1
   local generation = source_generation
   if source_buffer and vim.api.nvim_buf_is_valid(source_buffer) then
     vim.api.nvim_buf_clear_namespace(source_buffer, source_namespace, 0, -1)
   end
   source_buffer = buffer
-  vim.api.nvim_buf_set_extmark(buffer, source_namespace, line - 1, 0, {
-    line_hl_group = source_highlight,
-    priority = 250,
-  })
+  if last > row or limit > first then
+    vim.api.nvim_buf_set_extmark(buffer, source_namespace, row, first, {
+      end_row = last, end_col = limit, hl_group = source_highlight, priority = 250,
+    })
+  end
   vim.defer_fn(function()
     if generation ~= source_generation then return end
     if source_buffer and vim.api.nvim_buf_is_valid(source_buffer) then
       vim.api.nvim_buf_clear_namespace(source_buffer, source_namespace, 0, -1)
       source_buffer = nil
     end
-  end, 1000)
+  end, visual.feedback_ms)
   clear_sync_message()
+  -- Tinymist may send more than one result for the current mapping context.
+  if point.pane then
+    local pane = point.pane
+    point.pane = nil
+    require("renorm.workspace").focus_editor_from(pane)
+  end
 end
 
-local function handle_source(params, ctx)
-  if not params then return end
-  local filepath = params.filepath or (params.uri and vim.uri_to_fname(params.uri))
-  if not filepath then return end
-  local start = params.start or (params.selection and params.selection.start)
-  if not start then return end
-  local line = start.line
-  local character = start.character
-  if line == nil and type(start) == "table" then
-    line, character = start[1], start[2]
-  end
+local function handle_source(params, ctx, scheduled)
   local point = reverse_point
-  if not point then return end
-  if ctx and ctx.client_id and point.current.sync
-      and point.current.sync.client_id ~= ctx.client_id then return end
-  finish_reverse(point, filepath, line or 0, character or 0)
+  if not point or not params or not ctx or ctx.client_id ~= point.current.sync.client_id then return end
+  local filepath = params.filepath or (params.uri and vim.uri_to_fname(params.uri))
+  local range = params.selection or params
+  if not filepath or not range.start then return end
+  local function apply() finish_reverse(point, filepath, range.start, range["end"]) end
+  if scheduled then vim.schedule(apply) else apply() end
 end
 
 local function handle_term_event(current, message)
@@ -467,6 +490,7 @@ local function handle_term_event(current, message)
     if not page_no then return end
     local point = {
       current = current,
+      pane = current.pane,
       page_index = message.page_index,
       x = message.x,
       y = message.y,
@@ -513,26 +537,14 @@ function M.setup()
   vim.lsp.handlers["window/showDocument"] = function(err, params, ctx)
     local client = ctx and ctx.client_id and vim.lsp.get_client_by_id(ctx.client_id)
     if not err and client and client.name == "tinymist" then
-      local point = reverse_point
-      if point then
-        if point.current.sync and point.current.sync.client_id ~= ctx.client_id then
-          return { success = true }
-        end
-        local filepath = params and params.uri and vim.uri_to_fname(params.uri)
-        local start = params and params.selection and params.selection.start
-        if filepath and start then
-          vim.schedule(function()
-            finish_reverse(point, filepath, start.line or 0, start.character or 0)
-          end)
-        end
-      end
+      handle_source(params, ctx, true)
       return { success = true }
     end
     if default then return default(err, params, ctx) end
     return { success = false }
   end
-  vim.lsp.handlers["tinymist/preview/scrollSource"] = function(_, params, ctx)
-    handle_source(params, ctx)
+  vim.lsp.handlers["tinymist/preview/scrollSource"] = function(err, params, ctx)
+    if not err then handle_source(params, ctx) end
   end
   vim.api.nvim_create_autocmd("FileType", {
     pattern = "typst",

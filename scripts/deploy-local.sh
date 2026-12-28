@@ -21,8 +21,8 @@ reused when the build changes only application files.
 
 Managed upgrades accept --dry-run, --yes, --non-interactive, --interactive and
 --archives and preserve existing configuration and dependency policy. First
-installation and checkout migration also accept --preset, --dependency-mode,
---dep, --feature, --language, --component and --pilot.
+installation and checkout migration also accept --preset, --dep, --feature,
+--language, --component and --pilot.
 HELP
             exit 0
             ;;
@@ -121,13 +121,6 @@ def normalize(arguments):
             forwarded.append("--yes")
         elif option == "--pilot":
             continue
-        elif option == "--dependency-mode" or option.startswith("--dependency-mode="):
-            value = arguments[index] if option == "--dependency-mode" and index < len(arguments) else option.partition("=")[2]
-            if option == "--dependency-mode":
-                index += 1
-            if value not in ("auto", "private", "advanced"):
-                raise ValueError("invalid --dependency-mode value")
-            # Valid managed upgrade compatibility option; upgrades preserve policy.
         elif option in rejected or any(option.startswith(item + "=") for item in rejected):
             raise ValueError("Application upgrades preserve existing configuration and dependency policy")
         elif option == "--archives" and index < len(arguments):

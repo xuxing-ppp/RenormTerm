@@ -3,6 +3,10 @@ local M = {}
 -- The Python module is the only writer. This module reads settings.json
 -- directly and delegates every change to the non-interactive setter.
 local cache
+local config = vim.env.RENORM_CONFIG or vim.fn.fnamemodify(debug.getinfo(1, "S").source:sub(2), ":p:h:h:h")
+local shortcuts = vim.json.decode(table.concat(vim.fn.readfile(
+  config .. "/../shortcuts.json"), "\n"))
+M.shortcuts = shortcuts
 
 local function config_dir()
   return vim.fs.dirname(vim.fn.stdpath("config"))
@@ -27,11 +31,6 @@ end
 
 local function valid_theme(value)
   return value == "dark" or value == "light"
-end
-
-local function refresh_theme()
-  vim.api.nvim_exec_autocmds("ColorScheme", {})
-  vim.cmd.redraw()
 end
 
 local function decode()
@@ -63,7 +62,13 @@ local function decode()
         values.menu_theme = data.menu_theme
       end
     end
-    for _, name in ipairs({ "tab_icons", "temporary_file_tabs", "typst_save_only" }) do
+    if data.workspace_prefix ~= nil and not shortcuts.prefixes[data.workspace_prefix] then status = "malformed" end
+    if data.hint_delay ~= nil then
+      if vim.tbl_contains(shortcuts.delays, data.hint_delay) then values.hint_delay = data.hint_delay
+      else status = "malformed" end
+    end
+    for _, name in ipairs({ "tab_icons", "temporary_file_tabs", "typst_save_only",
+      "tree_follow", "tree_hidden", "tree_ignored" }) do
       if data[name] ~= nil then
         if type(data[name]) ~= "boolean" then
           values, status = { version = 1 }, "malformed"
@@ -83,6 +88,18 @@ local function decode()
   end
   cache = { key = key, data = data, status = status }
   return data, status
+end
+
+function M.explorer()
+  local data, status = decode()
+  if status ~= "ok" then data = {} end
+  return { follow_file = bool(data.tree_follow, false), hidden = bool(data.tree_hidden, false),
+    ignored = bool(data.tree_ignored, true) }
+end
+
+function M.hint_delay()
+  local data, status = decode()
+  return status == "ok" and data.hint_delay or shortcuts.delay
 end
 
 function M.preview_defaults()
@@ -154,33 +171,7 @@ function M.load()
     vim.notify("RenormTerm settings were written by a newer version; using defaults.",
       vim.log.levels.WARN)
   end
-  if vim.g.renorm_tab_icons ~= nil then
-    -- A caller already owns the session value.
-    M.tab_icons_override = true
-  else
-    M.tab_icons_override = false
-    apply_icons(bool(data.tab_icons, true))
-  end
-end
-
-function M.begin_override()
-  M.override_pending = true
-  M.pre_override_icons = vim.g.renorm_tab_icons
-  vim.g.renorm_tab_icons = nil
-end
-
-function M.end_override()
-  if not M.override_pending then return end
-  M.override_pending = false
-  if vim.g.renorm_tab_icons ~= nil then
-    M.tab_icons_override = true
-  else
-    M.tab_icons_override = false
-    vim.g.renorm_tab_icons = M.pre_override_icons
-  end
-  local theme = configured_theme()
-  if vim.o.background ~= theme then vim.o.background = theme end
-  refresh_theme()
+  apply_icons(bool(data.tab_icons, true))
 end
 
 local function tab_icons_enabled()
@@ -188,8 +179,6 @@ local function tab_icons_enabled()
 end
 
 function M.typst_save_only()
-  local override = vim.g.renorm_typst_save_only
-  if override ~= nil then return override and true or false end
   local data, status = decode()
   if status == "ok" then return bool(data.typst_save_only, false) end
   return false
@@ -197,29 +186,10 @@ end
 
 function M.effective()
   local data, status = decode()
-  local typst_override = vim.g.renorm_typst_save_only ~= nil
   local stored_icons = bool(data.tab_icons, true)
   local stored_typst = bool(data.typst_save_only, false)
-  local icon_source
-  if M.tab_icons_override then
-    icon_source = "local.lua"
-  elseif status ~= "ok" then
-    icon_source = "unavailable"
-  elseif data.tab_icons ~= nil then
-    icon_source = "store"
-  else
-    icon_source = "default"
-  end
-  local typst_source
-  if typst_override then
-    typst_source = "local.lua"
-  elseif status ~= "ok" then
-    typst_source = "unavailable"
-  elseif data.typst_save_only ~= nil then
-    typst_source = "store"
-  else
-    typst_source = "default"
-  end
+  local icon_source = status ~= "ok" and "unavailable" or data.tab_icons ~= nil and "store" or "default"
+  local typst_source = status ~= "ok" and "unavailable" or data.typst_save_only ~= nil and "store" or "default"
   return {
     status = status,
     tab_icons = {
@@ -284,12 +254,9 @@ function M.command(opts)
     return vim.notify("Use :IdeTabIcons on, :IdeTabIcons off, or no argument to toggle.",
       vim.log.levels.WARN)
   end
-  local override = M.tab_icons_override
   local ok, err = M.set(value)
   if not ok then return vim.notify(err, vim.log.levels.WARN) end
-  local message = "Tab icons " .. (value and "enabled" or "disabled") .. "."
-  if override then message = message .. " The local.lua override will apply again on the next start." end
-  vim.notify(message, vim.log.levels.INFO)
+  vim.notify("Tab icons " .. (value and "enabled" or "disabled") .. ".", vim.log.levels.INFO)
 end
 
 return M

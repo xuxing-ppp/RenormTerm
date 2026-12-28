@@ -81,18 +81,12 @@ jobs:
       - name: Use the checked-out revision for validation builds
         if: env.PUBLISH != 'true'
         run: echo "REVISION=$(git rev-parse HEAD)" >> "$GITHUB_ENV"
-      - name: Install test display library on Linux
-        if: runner.os == 'Linux'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends libutf8proc3
-      - name: Install test display library on macOS
-        if: runner.os == 'macOS'
-        run: brew list --versions utf8proc || HOMEBREW_NO_AUTO_UPDATE=1 brew install utf8proc
       - name: Run release regression tests
         run: |
           python -B tests/distribution.py
-          python -B tests/dependencies.py
+          python -B tests/upgrade.py
+          python -B tests/configuration-v3.py
+          python -B tests/private-records.py
           python -B tests/project-unit.py
           python -B tests/platform-contract.py
       - name: Build and verify the official artifact
@@ -104,6 +98,17 @@ jobs:
             > dist/artifact-id.txt
           test -f "dist/renormterm-$VERSION.tar.gz.sha256"
           grep -F "  renormterm-$VERSION.tar.gz" "dist/renormterm-$VERSION.tar.gz.sha256"
+      - name: Prepare release notes
+        run: |
+          set -eu
+          notes="docs/releases/$TAG.md"
+          if test -f "$notes"; then
+            cp "$notes" dist/release-notes.md
+          else
+            printf 'RenormTerm %s\n\n[Installation and upgrade guide](https://github.com/%s/blob/%s/docs/installation.md)\n' \
+              "$VERSION" "$GITHUB_REPOSITORY" "$TAG" > dist/release-notes.md
+          fi
+          test -s dist/release-notes.md
       - uses: actions/upload-artifact@v4
         with:
           name: release-${{ matrix.label }}
@@ -111,6 +116,7 @@ jobs:
             dist/renormterm-${{ env.VERSION }}.tar.gz
             dist/renormterm-${{ env.VERSION }}.tar.gz.sha256
             dist/artifact-id.txt
+            dist/release-notes.md
           if-no-files-found: error
 
   publish:
@@ -137,6 +143,7 @@ jobs:
           test -f "$ubuntu" && test -f "$ubuntu.sha256"
           test -f "$macos" && test -f "$macos.sha256"
           cmp "dist/release-ubuntu/artifact-id.txt" "dist/release-macos/artifact-id.txt"
+          cmp "dist/release-ubuntu/release-notes.md" "dist/release-macos/release-notes.md"
       - name: Refuse to overwrite an existing release
         if: env.PUBLISH == 'true'
         run: |
@@ -151,4 +158,4 @@ jobs:
           asset="dist/release-ubuntu/renormterm-$VERSION.tar.gz"
           gh release create "$TAG" "$asset" "$asset.sha256" --verify-tag \
             --repo "$GITHUB_REPOSITORY" --title "RenormTerm $VERSION" \
-            --notes "RenormTerm $VERSION"
+            --notes-file dist/release-ubuntu/release-notes.md

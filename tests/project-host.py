@@ -29,13 +29,13 @@ sys.dont_write_bytecode = True
 ROOT = Path(__file__).resolve().parents[1]
 ENTRY = ROOT / "bin/renorm"
 sys.path.insert(0, str(ENTRY.parent))
-import renorm_config
+from runtime_copy import configure_host
 import renorm_test
 from renorm_display import ANSI, display_width
 from preview_session import preview_shortcuts
 
 
-def load_app(name, entry=ENTRY):
+def load_app(name, entry=ROOT / "bin/renorm_app.py"):
     spec = spec_from_loader(name, SourceFileLoader(name, str(entry)))
     app = module_from_spec(spec)
     sys.modules[name] = app
@@ -218,47 +218,20 @@ def folder_browser_running(manager, project):
 def isolated_environment(base, runtime):
     previous = os.environ.copy()
     session_runtime = previous.get("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}")
-    # Provider preference is user configuration, so reuse the installed
-    # overrides rather than inventing a second dependency policy in the test.
-    overrides = {}
-    real_config = Path(previous.get("RENORM_ORIGINAL_XDG_CONFIG_HOME")
-                       or previous.get("XDG_CONFIG_HOME")
-                       or Path(previous.get("HOME", Path.home())) / ".config") / "renormterm/config.json"
-    try:
-        overrides = ((json.loads(real_config.read_text()).get("dependencies") or {})
-                     .get("overrides") or {})
-    except (OSError, ValueError):
-        pass
-    # Private tools are reused from the installed runtime, so carry their
-    # ownership evidence instead of treating them as unowned manual packages.
-    real_state = Path(previous.get("RENORM_ORIGINAL_XDG_STATE_HOME")
-                      or previous.get("XDG_STATE_HOME")
-                      or Path(previous.get("HOME", Path.home())) / ".local/state") / "renormterm/dependencies.json"
     try:
         if not previous.get("DBUS_SESSION_BUS_ADDRESS"):
             os.environ["DBUS_SESSION_BUS_ADDRESS"] = f"unix:path={session_runtime}/bus"
         # Give the test its own runtime copy so startup reconciliation cannot
         # modify the deployment, while keeping copied metadata and bindings valid.
         isolated = renorm_test.environment(base, runtime)
-        # The current package contract treats a runtime without configuration
-        # as a legacy v0.1.0 installation. Write the authoritative default.
-        config = base / "config/renormterm"
-        config.mkdir(parents=True, mode=0o700)
-        values = renorm_config.Catalog(ROOT).default_config()
-        values["dependencies"]["overrides"].update(overrides)
-        (config / "config.json").write_text(json.dumps(values, indent=2) + "\n")
-        state = base / "state/renormterm"
-        state.mkdir(parents=True, mode=0o700)
-        try:
-            shutil.copyfile(real_state, state / "dependencies.json")
-            (state / "dependencies.json").chmod(0o600)
-        except OSError:
-            pass
+        isolated["NVIM_NOTTYFAST"] = "1"
         isolated.setdefault("XDG_RUNTIME_DIR", session_runtime)
         isolated["HISTFILE"] = str(base / "history")
         os.environ.clear()
         os.environ.update(isolated)
-        yield
+        app = load_app("renorm_isolated")
+        configure_host(app, previous)
+        yield app
     finally:
         os.environ.clear()
         os.environ.update(previous)
@@ -509,15 +482,15 @@ def lifecycle(manager, source, destination):
                lambda: b"Project  " in first.output and b"project-a" in first.output)
     first.resize(28, 100)
     eventually("bar restores the full path", lambda: root_banner in first.output)
-    first.keys(b"\x12e")
-    eventually("Ctrl-r e opens the same sidebar", lambda: manager.editor(project, tree_windows) == "1")
+    first.keys(b"\x1b[19~e")
+    eventually("F8 e opens the same sidebar", lambda: manager.editor(project, tree_windows) == "1")
     first.keys(b"\x1b[19~e")
     eventually("F8 e hides the same sidebar", lambda: manager.editor(project, tree_windows) == "0")
     first.keys(b"\x1b[19~e")
     eventually("F8 e restores the sidebar", lambda: manager.editor(project, tree_windows) == "1")
     first.drain()
     first.output = b""
-    first.keys(b"\x12")
+    first.keys(b"\x1b[19~")
     eventually("global prefix hint appears after a pause", lambda: b"Toggle File Tree" in first.output)
     first.output = b""
     first.keys(b"\x1b")
@@ -539,34 +512,41 @@ def lifecycle(manager, source, destination):
     assert manager.editor(project, edit) == "1"
     assert manager.editor(project, "&filetype") == "text"
     first.keys(b"iabc ")
-    first.keys(b"\x12\x12a")
-    eventually("double Ctrl-r passes the Insert-mode register command",
+    first.keys(b"\x12a")
+    eventually("single Ctrl-r passes the Insert-mode register command",
                lambda: "abc pass" in (manager.editor(project, "getline(1)") or ""))
-    first.keys(b"\x12e")
+    first.keys(b"\x1b[19~e")
     eventually("global shortcuts work while inserting", lambda: manager.editor(project, tree_windows) == "0")
     first.keys(b"\x1b")
     eventually("back in Normal mode", lambda: manager.editor(project, "mode()") == "n")
     assert manager.editor(project, "execute('edit!')") is not None
     first.keys(b" e")
     eventually("tree opened again from Normal mode", lambda: manager.editor(project, tree_windows) == "1")
-    tree_position = (
-        "luaeval(\"(function() local w = Snacks.picker.get({ source = 'explorer' })[1].list.win.win;"
-        " local c = vim.api.nvim_win_get_cursor(w); local p = vim.fn.screenpos(w, c[1], 1);"
-        " return vim.json.encode({ p.row, p.col }) end)()\")"
-    )
-    position = eventually("file tree mouse target is rendered", lambda: manager.editor(project, tree_position))
+    # Resolve the nested directory's rendered row. The toolbar, tree focus and
+    # Zellij project bar can all move the target independently.
+    directory_position = """(function(path)
+      local picker = Snacks.picker.get({ source = 'explorer' })[1]
+      for item, index in picker:iter() do
+        if item.file == path then
+          picker.list:view(index)
+          vim.cmd.redraw()
+          local w = picker.list.win.win
+          local p = vim.fn.screenpos(w, vim.api.nvim_win_get_cursor(w)[1], 1)
+          if p.row > 0 then return vim.json.encode({ p.row, p.col }) end
+        end
+      end
+      return ''
+    end)(_A)""".replace("\n", " ")
+    tree_position = "luaeval(" + json.dumps(directory_position) + "," + json.dumps(str(subdir)) + ")"
+    position = eventually("nested directory is rendered", lambda: manager.editor(project, tree_position))
     row, column = json.loads(position)
-    # Snacks renders a header and toolbar above the first entry. Zellij's
-    # project bar adds one more row above Neovim's grid.
     source_window = manager.editor(project, "win_getid()")
-    first.click(2, column + 2, row + 4)
+    first.click(2, column + origin_x + 1, row + origin_y)
     eventually("right-click opens the directory menu",
                lambda: manager.editor(project, "&filetype") == "renorm_context_menu")
     entries = manager.editor(project, "join(getline(1,'$'))")
-    # The tree is rooted at the project, so its root entry offers Browse Parent;
-    # Browse Here is used for nested directories.
-    assert "Browse Here" in entries or "Browse Parent" in entries, entries
-    assert "Reset to Initial Root" in entries, entries
+    assert "Browse Here" in entries and "Move " in entries and "Rename" in entries, entries
+    assert "Browse Parent" not in entries and "Reset to Initial Root" not in entries, entries
     assert "Open as Project" not in entries
     menu = json.loads(manager.editor(
         project,
@@ -607,15 +587,23 @@ def lifecycle(manager, source, destination):
     eventually("one outside click closes the directory menu without activating the background",
                lambda: manager.editor(project, "&filetype") != "renorm_context_menu")
     assert manager.editor(project, "win_getid()") == source_window
-    first.click(0, outside_x + origin_x, outside_y + origin_y)
+    # Click actual text after dismissal, away from the previous click so it
+    # cannot be interpreted as a double click on an empty screen cell.
+    editor = int(manager.editor(project, editor_window))
+    pos = json.loads(manager.editor(project, f"json_encode(screenpos({editor}, 1, 1))"))
+    assert pos["row"] > 0 and pos["col"] > 0, pos
+    first.click(0, pos["col"] + origin_x, pos["row"] + origin_y)
     eventually("a click in the editor then focuses it",
                lambda: manager.editor(project, "expand('%:t')") == file.name)
-    preview_shortcuts(manager, project, source, first.keys, first.resize, eventually)
+    def preview_keys(data):
+        first.keys(data.replace(b"\x12", b"\x1b[19~"))
+
+    preview_shortcuts(manager, project, source, preview_keys, first.resize, eventually)
     second = Frontend(alias)
     eventually("the aliased path reused the session", lambda: manager.client_count(project) == 2)
     first.output = b""
     second.output = b""
-    first.keys(b"\x12ws\x12wp")
+    first.keys(b"\x1b[19~ws\x1b[19~wp")
     eventually("Projects opened only for the initiating client",
                lambda: recent_screen(manager, project) and b"Projects" in first.output
                and b"Projects" not in second.output)
@@ -637,6 +625,12 @@ def lifecycle(manager, source, destination):
     first = Frontend(source)
     eventually("The first client reattached", lambda: manager.client_count(project) == 2)
     first.resize(28, 100)
+    # F8 must now reach Neovim instead of entering the workspace menu.
+    marker = """luaeval("(function() vim.keymap.set('n', '<F8>', function() vim.g.old_f8 = 1 end); return 1 end)()")"""
+    assert manager.editor(project, marker) == "1"
+    first.keys(b"\x1b[19~")
+    eventually("old prefix released after reconnect", lambda: manager.editor(project, "get(g:, 'old_f8', 0)") == "1")
+    assert manager.editor(project, "execute('nunmap <F8>')") is not None
     first.keys(b"\x12wc")
     eventually("Ctrl-r w c exited the originating client", first.exited)
     assert first.result == 0 and not second.exited()
@@ -984,8 +978,7 @@ def main():
             raise SystemExit(status)
     else:
         base = renorm_test.worker()
-        with isolated_environment(base, deployment.RUNTIME_DATA):
-            app = load_app("renorm_isolated")
+        with isolated_environment(base, deployment.RUNTIME_DATA) as app:
             manager = app.manager()
             source, destination = base / "project-a", base / "switch-destination"
             source.mkdir()

@@ -1,4 +1,4 @@
-"""Linux process scopes and supervised workers used by the workspace manager."""
+"""Linux process scopes and supervised workers used by workspace lifecycle commands."""
 
 from contextlib import contextmanager
 import os
@@ -79,12 +79,12 @@ def scope_processes(self, kind, key=""):
         except (OSError, ValueError):
             # Relevant evidence was present but could not be read.
             return None
-        if any(line.rstrip("/").endswith(marker) for line in lines):
+        if any(line.rstrip("/").endswith(marker) or marker + "/" in line for line in lines):
             members.add(int(entry.name))
     return members
 
 
-def activity_scopes(self):
+def activity_scopes(tag):
     """Return live workspace, terminal and backend scopes from one /proc pass.
 
     Descendant cgroups and scopes without an index record are included. Only an
@@ -92,7 +92,7 @@ def activity_scopes(self):
     processes cannot block maintenance.
     """
     pattern = re.compile(
-        re.escape(f"renorm-{self.tag}-")
+        re.escape(f"/renorm-{tag}-")
         + r"(?:(workspace|terminal)(?:-([^/]+))?|(backend))\.scope(?:/|$)")
     workspaces, terminals, backend, unknown = set(), set(), False, False
     try:
@@ -128,16 +128,6 @@ def activity_scopes(self):
 
 
 def scope(self, kind, key=""):
-    runtime = getattr(self.app, "RUNTIME_DATA", None)
-    command = runtime / "commands/systemctl" if runtime is not None else None
-    if command is not None and (command.is_symlink() or not command.is_file()
-                                or not os.access(command, os.X_OK)):
-        # A missing wrapper must never look inactive. Procfs still proves
-        # membership for a backend whose socket has already gone away.
-        try:
-            return self.scope_processes(kind, key)
-        except OSError:
-            return None
     try:
         return self.scope_snapshot(kind, key)[2]
     except RuntimeError:

@@ -126,7 +126,8 @@ function M.compile(path)
       vim.log.levels.WARN)
   end
   if not features.component("typst", "compiler") then
-    return notify("Typst compilation is disabled. Enable the Compiler component in RenormTerm Manager.",
+    return notify("Typst compilation is disabled. Close workspaces and run "
+      .. "renorm manage install --component typst:compiler=on",
       vim.log.levels.INFO)
   end
 

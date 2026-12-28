@@ -1,15 +1,26 @@
 """RenormTerm Settings presentation.
 
-The store, validation and writes live in ``renorm_settings``. This module only
-draws the fixed settings page and keeps the originating workspace in sync when
+Preferences use renorm_settings. Built-in switches use the shared configuration service.
+This module draws the settings page and keeps the originating workspace in sync when
 an already-running editor can apply a setting immediately.
 """
 
+from concurrent.futures import ThreadPoolExecutor
 import curses
+from contextlib import contextmanager
+import fcntl
 import json
+import os
+from pathlib import Path
+import re
+import shlex
+import stat
 import subprocess as sp
 import sys
+import time
+from threading import Event
 
+import renorm_config
 import renorm_display
 import renorm_manager
 import renorm_prompt
@@ -19,7 +30,10 @@ import renorm_title
 
 SETTINGS_TITLE = "RenormTerm Settings"
 SETTINGS_ARGUMENT = "_settings"
-SECTIONS = (("appearance", "Appearance"), ("editor", "Editor"), ("preview", "Preview"))
+SECTIONS = (("appearance", "Appearance"), ("editor", "Editor"), ("preview", "Preview"),
+            ("workspace", "Workspace"), ("languages", "Languages"))
+COMPONENT_LABELS = {"lsp": "Language server (LSP)", "linter": "Automatic lint"}
+SWITCH_KINDS = ("language", "component")
 MODE_LABELS = {"pdf": "PDF", "live": "Live PDF", "markdown": "Markdown", "disabled": "Disabled"}
 REFRESH_VALUES = (("change", "On change"), ("save", "On save"))
 THEME_NOTICE = "Theme saved. Close and reopen the workspace to apply."
@@ -43,14 +57,87 @@ def _remote(app, session, expression):
     return value
 
 
+PERSONAL_ACTIONS = (
+    ("file", "Editor settings", "init.lua"),
+    ("plugins", "Plugins", "plugins.lua"),
+    ("tools", "Language tools", "tools.lua"),
+    ("lazy", "Plugin manager", ":Lazy"),
+    ("directory", "Open configuration directory", ""),
+)
+
+
+def personal_configuration(app, prompt, choice=None):
+    """Shared action for Settings and Manager, independent of stored preferences."""
+    directory = app.CONFIG / "editor"
+    if choice is None:
+        choices = [(key, (label + "  " + name).rstrip()) for key, label, name in PERSONAL_ACTIONS]
+        choice = prompt.choose("Personal Neovim configuration", choices + [("path", "Show path and editing tips")])
+    if not choice:
+        return ""
+    entry = directory / "init.lua"
+    if choice == "path":
+        prompt.confirm(f"{entry} — Edit keys in init.lua, plugins in plugins.lua and language tools in tools.lua. Reopen to apply.",
+                       [("back", "Back")], "back", ())
+        return ""
+    files = {key: name for key, _, name in PERSONAL_ACTIONS if name.endswith(".lua")}
+    target = directory / files.get(choice, "")
+    try:
+        session = app.manager().origin()
+        if session:
+            expression = """luaeval("require('renorm.personal').open('%s')")""" % choice
+            if _remote(app, session, expression) != "1":
+                raise RuntimeError("Could not open in the workspace editor")
+            return "Opened in workspace. Close this menu to continue."
+        if choice == "lazy":
+            code = _open_editor(app, prompt, plugins=True)
+        else:
+            code = _open_editor(app, prompt, config_path=target)
+        if code:
+            raise RuntimeError(f"Neovim exited with status {code}")
+        return "Reopen the workspace to apply changes."
+    except (OSError, RuntimeError, ValueError, sp.SubprocessError) as error:
+        prompt.confirm(f"{target} — {error}", [("back", "Back")], "back", ())
+        return ""
+
+
+def _open_editor(app, prompt, **options):
+    prompt.mouse.enable(False)
+    curses.def_prog_mode()
+    curses.endwin()
+    try:
+        return app.standalone_nvim(**options)
+    finally:
+        curses.reset_prog_mode()
+        prompt.screen.clear()
+        prompt.screen.refresh()
+        prompt.mouse.enable(True)
+
+
+def restore_personal(app, prompt):
+    choice = prompt.choose("Load trusted personal configuration and review", [
+        ("EditorRestorePlugins", "Personal plugins · plugins.lua"),
+        ("EditorRestoreTools", "Personal language tools · tools.lua"),
+    ])
+    if not choice:
+        return ""
+    try:
+        result = _open_editor(app, prompt, restore=choice)
+        if isinstance(result, str):
+            return result
+        if result:
+            raise RuntimeError(f"Neovim exited with status {result}")
+        return "Review closed."
+    except (OSError, RuntimeError, ValueError, sp.SubprocessError) as error:
+        prompt.confirm(f"{app.CONFIG / 'editor'} — {error}", [("back", "Back")], "back", ())
+        return ""
+
+
 class SettingsUI:
     def __init__(self, app):
         self.app = app
         self.config = app.CONFIG
         self.root = app.ROOT
         self.session = _session(app)
-        self.remote = None
-        self.remote_error = None
         self.screen = None
         self.mouse = None
         self.prompt = None
@@ -61,16 +148,127 @@ class SettingsUI:
         self.notice = ""
         self.notice_role = "hint"
         self.hits = []
+        self.expanded_languages = set()
+        self.builtins = renorm_config.Catalog(self.root)
+        self._checking = None
+        self._load_switches()
         self.data = {}
         self.status = "missing"
         self.catalog = {}
-        self.effective_loaded = False
         self.defaults = renorm_settings.defaults()
         try:
             self.migration = renorm_settings.ensure_migrated(app)
         except (OSError, RuntimeError, ValueError, ImportError):
             self.migration = "failed"
         self.reload()
+
+    def _load_switches(self):
+        self._cancel_checks()
+        self._problems = None
+        try:
+            self.switches, _, self.snapshot = renorm_config.load_snapshot(self.app, self.builtins)
+            self.switch_error = ""
+        except (OSError, RuntimeError, ValueError) as error:
+            self.switches = self.snapshot = None
+            self.switch_error = str(error)
+
+    def _cancel_checks(self):
+        if self._checking is not None:
+            self._cancelled.set()
+            self._checking.cancel()
+            self._checking = None
+
+    def _set_evidence(self, statuses):
+        platform = renorm_manager.platform_name(self.app)
+        self._problems = renorm_manager.switch_tool_problems(self.builtins, platform, statuses)
+
+    def _refresh_checks(self, worker):
+        if self._checking is not None:
+            if self._checking.done():
+                try:
+                    self._set_evidence(self._checking.result())
+                except (OSError, RuntimeError, ValueError, sp.SubprocessError) as error:
+                    self._set_evidence({})
+                    self.notice, self.notice_role = str(error), "warning"
+                finally:
+                    self._checking = None
+        elif self._problems is None and not self.switch_error:
+            self._cancelled = Event()
+            self._checking = worker.submit(
+                renorm_manager.check_language_tools, self.app, self.switches, self._cancelled,
+                workspace=bool(self.session))
+
+    def _language_rows(self):
+        if self.switch_error:
+            return []
+        rows = []
+        problems = self._problems or {}
+        for key, language in self.builtins.languages.items():
+            components = self.builtins.automatic_components(key)
+            if not components:
+                continue
+            values = self.switches["languages"][key]
+            eligible = [r for r in components if f"{key}.{r}" not in problems]
+            count = sum(values[r] for r in eligible)
+            state = "off" if not count else "on" if count == len(eligible) else "mixed"
+            expanded = key in self.expanded_languages
+            note = (f"{count}/{len(eligible)} on" if len(eligible) == len(components)
+                    else f"{len(eligible)}/{len(components)} available")
+            rows.append({"kind": "language", "key": key, "role": None, "value": state,
+                         "label": ("▾ " if expanded else "▸ ") + language["name"],
+                         "note": note, "readonly": False,
+                         "problem": "" if eligible else "Expand to see missing requirements",
+                         "options": [("on", "On"), ("off", "Off")]})
+            if expanded:
+                for role, tools in components.items():
+                    problem = problems.get(f"{key}.{role}", "")
+                    label = COMPONENT_LABELS[role]
+                    if role == "linter" and any(self.builtins.mason.get(t, {}).get("lsp") for t in tools):
+                        label += " (LSP)"
+                    rows.append({"kind": "component", "key": key, "role": role,
+                                 "label": "    " + label, "value": "on" if values[role] else "off",
+                                 "note": problem or ", ".join(tools), "problem": problem,
+                                 "readonly": False, "options": [("on", "On"), ("off", "Off")]})
+        return rows
+
+    def _explain(self, problem):
+        if problem.startswith("Not checked"):
+            problem += " · Maintenance → Validate All"
+        elif not problem.startswith(("Enable ", "Expand ")):
+            problem += " · Manager → Packages"
+        self.notice, self.notice_role = problem, "warning"
+
+    def _save_switches(self, rows, value=None):
+        if self._checking is not None:
+            self.notice, self.notice_role = "Checking language tools. Try again shortly.", "hint"
+            return
+        defaults = self.builtins.default_config() if value is None else None
+        changes = {}
+        for row in rows:
+            key = row["key"]
+            roles = [row["role"]] if row["role"] else self.builtins.automatic_components(key)
+            for role in roles:
+                changes[key, role] = defaults["languages"][key][role] if defaults else value == "on"
+        try:
+            skipped, failed, saved = renorm_manager.save_language_settings(
+                self.app, changes, self.snapshot, workspace=self.session)
+        except renorm_manager.ConfigChanged:
+            self.notice = "Changed elsewhere. Reloaded switches. Try again."
+            self.notice_role = "warning"
+        except (OSError, RuntimeError, ValueError) as error:
+            self.notice = str(error)
+            self.notice_role = "warning"
+        else:
+            if not saved:
+                self._explain(skipped[0])
+            elif failed:
+                self.notice_role = "warning"
+                self.notice = f"Saved · Reopen {len(failed)} workspace(s) to apply"
+            elif skipped:
+                self.notice, self.notice_role = "Saved available items · " + skipped[0], "warning"
+            else:
+                self._report("Saved · Built-in services updated")
+        self._load_switches()
 
     def reload(self):
         self.data, self.status = renorm_settings.read(self.config, self.root)
@@ -80,30 +278,6 @@ class SettingsUI:
             self.catalog = {}
             self.notice = str(error)
             self.notice_role = "warning"
-
-    def ensure_effective(self):
-        if not self.effective_loaded:
-            self.query_effective()
-
-    def query_effective(self):
-        self.effective_loaded = True
-        value = _remote(
-            self.app, self.session,
-            'luaeval("vim.json.encode(require(\'renorm.settings\').effective())")')
-        if value:
-            try:
-                parsed = json.loads(value)
-            except ValueError:
-                parsed = None
-            if isinstance(parsed, dict):
-                self.remote = parsed
-                self.remote_error = None
-                return
-        self.remote = None
-        if self.session:
-            self.remote_error = "The running editor did not report override state."
-        else:
-            self.remote_error = "Overrides cannot be checked outside a workspace."
 
     def theme(self):
         value = self.data.get("menu_theme", self.defaults["menu_theme"])
@@ -125,16 +299,12 @@ class SettingsUI:
                 "readonly": False, "note": THEME_NOTE,
             })
         elif section == "editor":
-            self.ensure_effective()
             stored_icons = self.data.get("tab_icons", self.defaults["tab_icons"])
-            effective = self._effective("tab_icons")
-            icon_value = effective[0] if effective else stored_icons
             rows.append({
                 "kind": "tab_icons", "key": "tab_icons", "label": "Tab icons",
-                "value": "on" if icon_value else "off",
+                "value": "on" if stored_icons else "off",
                 "options": [("on", "On"), ("off", "Off")],
-                "readonly": bool(effective and effective[1] == "local.lua"),
-                "note": self._override_note("tab_icons", effective),
+                "readonly": False, "note": "",
             })
             stored_tabs = self.data.get("temporary_file_tabs", self.defaults["temporary_file_tabs"])
             rows.append({
@@ -144,8 +314,27 @@ class SettingsUI:
                 "readonly": False,
                 "note": "",
             })
+            for key, label in (("tree_follow", "Follow current file"), ("tree_hidden", "Show hidden files"),
+                               ("tree_ignored", "Show gitignored files")):
+                rows.append({"kind": key, "key": key, "label": label,
+                             "value": "on" if self.data.get(key, self.defaults[key]) else "off",
+                             "options": [("on", "On"), ("off", "Off")], "readonly": False,
+                             "note": "Reopen tree"})
+            for key, label, name in PERSONAL_ACTIONS:
+                rows.append({"kind": "personal", "key": key, "label": label,
+                             "value": "open", "options": [("open", name or "Open…")],
+                             "heading": "Personal configuration" if key == "file" else None,
+                             "readonly": True, "note": ""})
+        elif section == "workspace":
+            for key, label, note in (("workspace_prefix", "Global prefix", "Next connection"),
+                                     ("hint_delay", "Shortcut hint delay", "Restart workspace")):
+                options = [(v, f"{v} ms" if key == "hint_delay" else v)
+                           for v in renorm_settings.BY_KEY[key]["values"]]
+                rows.append({"kind": key, "key": key, "label": label, "options": options,
+                             "value": self.data.get(key, self.defaults[key]), "readonly": False, "note": note})
+        elif section == "languages":
+            return self._language_rows()
         else:
-            self.ensure_effective()
             for ext in sorted(self.catalog):
                 entry = self.catalog[ext]
                 value = self.data.get("preview_defaults", {}).get(ext, entry["default"])
@@ -156,38 +345,17 @@ class SettingsUI:
                     "label": "." + ext + "  " + entry["name"],
                     "value": value, "options": options, "readonly": False, "note": "",
                 })
+            if rows:
+                rows[0]["heading"] = "Preview defaults"
             stored = self.data.get("typst_save_only", self.defaults["typst_save_only"])
-            effective = self._effective("typst_save_only")
             rows.append({
                 "kind": "typst_save_only", "key": "typst_save_only",
-                "label": "Typst live-preview refresh",
-                "value": "save" if (effective[0] if effective else stored) else "change",
+                "label": "Typst live-preview refresh", "heading": "Refresh behavior",
+                "value": "save" if stored else "change",
                 "options": list(REFRESH_VALUES),
-                "readonly": bool(effective and effective[1] == "local.lua"),
-                "note": self._override_note("typst_save_only", effective),
+                "readonly": False, "note": "",
             })
         return rows
-
-    def _effective(self, key):
-        if self.remote and isinstance(self.remote.get(key), dict):
-            entry = self.remote[key]
-            value = entry.get("value")
-            return value, entry.get("source", "unavailable"), entry.get("stored", value)
-        return None
-
-    def _override_note(self, key, effective):
-        if effective:
-            value, source, stored = effective
-            if source == "local.lua":
-                return "local.lua override"
-            if stored != value:
-                if key == "typst_save_only":
-                    return "stored " + ("save" if stored else "change")
-                return "stored " + ("On" if stored else "Off")
-            return ""
-        if self.session:
-            return "override state unavailable"
-        return "Overrides cannot be checked outside a workspace"
 
     def _value_index(self, row):
         values = [value for value, _ in row["options"]]
@@ -196,31 +364,35 @@ class SettingsUI:
         except ValueError:
             return 0
 
+    def _open_personal(self, row):
+        self._report(personal_configuration(self.app, self.prompt, row["key"]))
+
     def _change(self, row, step=1):
         if self.read_only() or row["readonly"]:
             return
         values = [value for value, _ in row["options"]]
         index = self._value_index(row)
-        value = values[(index + step) % len(values)]
+        value = "on" if row["value"] == "mixed" else values[(index + step) % len(values)]
         self._save(row, value)
 
     def _save(self, row, value):
         self.notice = ""
         self.notice_role = "hint"
         kind = row["kind"]
+        if kind in SWITCH_KINDS:
+            if row.get("problem"):
+                self._explain(row["problem"])
+                return
+            self._save_switches([row], value)
+            return
         try:
-            if kind == "menu_theme":
-                renorm_settings.set_value(self.config, self.root, "menu_theme", value)
-            elif kind == "tab_icons":
-                renorm_settings.set_value(self.config, self.root, "tab_icons", value == "on")
-            elif kind == "temporary_file_tabs":
-                renorm_settings.set_value(self.config, self.root,
-                                          "temporary_file_tabs", value == "on")
-            elif kind == "typst_save_only":
+            if kind == "typst_save_only":
                 renorm_settings.set_value(self.config, self.root,
                                           "typst_save_only", value == "save")
             elif kind == "preview":
                 renorm_settings.set_preview(self.config, self.root, row["ext"], value)
+            else:
+                renorm_settings.set_value(self.config, self.root, row["key"], value)
         except (OSError, renorm_settings.SettingsError) as error:
             self.notice = str(error) or "Could not update settings"
             self.notice_role = "warning"
@@ -230,11 +402,8 @@ class SettingsUI:
             self.notice = THEME_NOTICE
             self.notice_role = "title"
             return
-        problems, expected = self._post_write(
-            icons=kind == "tab_icons", file_tabs=kind == "temporary_file_tabs",
-            query=kind in ("tab_icons", "typst_save_only"))
-        key = row.get("key") if kind in ("tab_icons", "typst_save_only") else None
-        self._report("Saved", key=key, expected=expected, problems=problems)
+        self._report("Saved", problems=self._post_write(
+            icons=kind == "tab_icons", file_tabs=kind == "temporary_file_tabs"))
 
     def _apply(self, expression):
         if not self.session:
@@ -243,19 +412,12 @@ class SettingsUI:
 
     def _apply_icons_runtime(self):
         if not self.session:
-            return [], {}
-        self.ensure_effective()
-        state = self._effective("tab_icons")
-        source = state[1] if state else None
+            return []
         value = bool(self.data.get("tab_icons", self.defaults["tab_icons"]))
-        if source is None:
-            return ["the tab icon setting could not be verified"], {}
-        if source == "local.lua":
-            return [], {}
         if self._apply('luaeval("require(\'renorm.settings\').apply_tab_icons(%s)")'
                        % ("true" if value else "false")) is False:
-            return ["the running editor could not apply tab icons"], {"tab_icons": value}
-        return [], {"tab_icons": value}
+            return ["the running editor could not apply tab icons"]
+        return []
 
     def _apply_file_tabs_runtime(self):
         if not self.session:
@@ -266,53 +428,19 @@ class SettingsUI:
             return ["the running editor could not promote open file tabs"]
         return []
 
-    def _post_write(self, *, icons=False, file_tabs=False, query=False):
+    def _post_write(self, *, icons=False, file_tabs=False):
         problems = []
-        expected = {}
         if icons:
-            found, values = self._apply_icons_runtime()
-            problems.extend(found)
-            expected.update(values)
+            problems.extend(self._apply_icons_runtime())
         if file_tabs:
             problems.extend(self._apply_file_tabs_runtime())
-        if query and self.session:
-            self.query_effective()
-        return problems, expected
+        return problems
 
-    def _source(self, key):
-        state = self._effective(key)
-        return state[1] if state else None
-
-    def _overridden(self, key):
-        return self._source(key) == "local.lua"
-
-    def _report(self, notice, *, key=None, expected=None, problems=(), all_keys=()):
+    def _report(self, notice, *, problems=()):
         if problems:
             self.notice = notice + "; " + "; ".join(problems) + "."
             self.notice_role = "warning"
             return
-        expected = expected or {}
-        for name, value in expected.items():
-            state = self._effective(name)
-            if not state or state[0] != value:
-                self.notice = notice + "; the editor did not apply it."
-                self.notice_role = "warning"
-                return
-        if self.session and self.remote is None and (key or all_keys):
-            self.notice = notice + "; override state could not be verified."
-            self.notice_role = "warning"
-            return
-        if all_keys:
-            if any(self._overridden(name) for name in all_keys):
-                self.notice = notice + "; active overrides still apply."
-                self.notice_role = "title"
-                return
-        elif key:
-            source = self._source(key)
-            if source == "local.lua":
-                self.notice = notice + "; the local.lua override remains active."
-                self.notice_role = "title"
-                return
         self.notice = notice
         self.notice_role = "title"
 
@@ -323,6 +451,11 @@ class SettingsUI:
         if not rows:
             return
         row = rows[min(self.row, len(rows) - 1)]
+        if row["kind"] in SWITCH_KINDS:
+            self._save_switches([row])
+            return
+        if row["kind"] == "personal":
+            return
         if row["readonly"]:
             self.notice = "This setting is overridden for the current session"
             self.notice_role = "warning"
@@ -342,16 +475,17 @@ class SettingsUI:
             self.notice = THEME_NOTICE
             self.notice_role = "title"
             return
-        problems, expected = self._post_write(
-            icons=kind == "tab_icons", file_tabs=kind == "temporary_file_tabs",
-            query=kind in ("tab_icons", "typst_save_only"))
-        key = row.get("key") if kind in ("tab_icons", "typst_save_only") else None
-        self._report("Reset", key=key, expected=expected, problems=problems)
+        self._report("Reset", problems=self._post_write(
+            icons=kind == "tab_icons", file_tabs=kind == "temporary_file_tabs"))
 
     def _reset_section(self):
         if self.read_only():
             return
         section = SECTIONS[self.section][0]
+        rows = self.rows()
+        if rows and rows[self.row]["kind"] in SWITCH_KINDS:
+            self._save_switches([r for r in rows if r["kind"] == "language"])
+            return
         try:
             renorm_settings.reset_section(self.config, self.root, section)
         except (OSError, renorm_settings.SettingsError) as error:
@@ -364,12 +498,10 @@ class SettingsUI:
             self.notice_role = "title"
             return
         if section == "editor":
-            problems, expected = self._post_write(icons=True, file_tabs=True, query=True)
-            key = "tab_icons"
+            problems = self._post_write(icons=True, file_tabs=True)
         else:
-            problems, expected = self._post_write()
-            key = None
-        self._report("Section reset", key=key, expected=expected, problems=problems)
+            problems = self._post_write()
+        self._report("Section reset", problems=problems)
 
     def _reset_all(self):
         if not self.can_reset_all():
@@ -383,10 +515,9 @@ class SettingsUI:
             self.notice_role = "warning"
             return
         self.reload()
-        problems, expected = self._post_write(icons=True, file_tabs=True, query=True)
-        notice = THEME_NOTICE if self.theme() != theme_before else "All settings reset"
-        self._report(notice, expected=expected, problems=problems,
-                     all_keys=("tab_icons", "typst_save_only"))
+        problems = self._post_write(icons=True, file_tabs=True)
+        notice = THEME_NOTICE if self.theme() != theme_before else "All preferences reset"
+        self._report(notice, problems=problems)
 
     def _reset_dialog(self):
         if self.migration == "failed":
@@ -404,11 +535,17 @@ class SettingsUI:
             if choice == "confirm":
                 self._reset_all()
             return
+        rows = self.rows()
+        if not rows:
+            return
+        switches = rows[self.row]["kind"] in SWITCH_KINDS
+        choices = [("current", "Current setting"),
+                   ("section", "Section switches" if switches else "Section preferences")]
+        if not switches:
+            choices.append(("all", "All preferences"))
         choice = self.prompt.confirm(
-            "Reset stored settings",
-            [("current", "Current setting"), ("section", "Current section"),
-             ("all", "All settings")],
-            "current", ("all",))
+            "Reset built-in switches" if switches else "Reset preferences (keeps built-in switches)",
+            choices, "current", ("all",))
         if choice == "current":
             self._reset_current()
         elif choice == "section":
@@ -418,17 +555,16 @@ class SettingsUI:
 
     def _handle(self, key):
         rows = self.rows()
+        if key != curses.KEY_RESIZE:
+            self.notice = ""
         if key in ("q", "Q"):
             return True
         if key in ("\x1b", "\x03", renorm_prompt.ESCAPE):
             if self.focus == "content":
                 self.focus = "nav"
             return False
-        if key in ("1", "2", "3"):
-            self.section = int(key) - 1
-            self.row = 0
-            self.offset = 0
-            self.focus = "content"
+        if key in ("1", "2", "3", "4", "5"):
+            self._select_section(int(key) - 1)
             return False
         if key == "\t":
             if self.focus == "content":
@@ -439,10 +575,16 @@ class SettingsUI:
         if key in ("\n", "\r", curses.KEY_ENTER):
             if self.focus == "nav":
                 self.focus = "content"
+            elif rows:
+                self._select_row(self.row)
             return False
         if key == " ":
             if self.focus == "content" and rows:
-                self._change(rows[min(self.row, len(rows) - 1)], 1)
+                row = rows[min(self.row, len(rows) - 1)]
+                if row["kind"] == "personal":
+                    self._open_personal(row)
+                else:
+                    self._change(row, 1)
             return False
         if key in (curses.KEY_UP, "k"):
             if self.focus == "nav":
@@ -471,12 +613,12 @@ class SettingsUI:
             if self.focus == "content" and rows:
                 self._change(rows[min(self.row, len(rows) - 1)], 1)
         elif key == "r":
-            if self.focus == "content":
-                if self.read_only():
-                    self.notice = "Read-only settings"
-                    self.notice_role = "warning"
-                else:
-                    self._reset_current()
+            self._load_switches()
+            self.reload()
+            if self.switch_error:
+                self.notice, self.notice_role = "Switches unavailable · " + self.switch_error, "warning"
+            elif not self.notice:
+                self._report("Reloaded settings")
         elif key == "R":
             if self.focus == "content":
                 self._reset_dialog()
@@ -508,8 +650,10 @@ class SettingsUI:
         if narrow:
             x = 2
             for index, (_, name) in enumerate(SECTIONS):
-                text = f"{index + 1} {name}"
                 active = index == self.section
+                text = f"{index + 1} {name[:4]}" if width >= 55 else str(index + 1)
+                if active and 37 <= width < 55:
+                    text += " " + name
                 role = "selected" if active and self.focus == "nav" else (
                     "title" if active else "hint")
                 prompt.put(y, x, text, role)
@@ -523,7 +667,7 @@ class SettingsUI:
                 active = index == self.section
                 role = "selected" if active and self.focus == "nav" else (
                     "title" if active else "body")
-                prompt.put(y + index, 2, ("› " if active else "  ") + name, role)
+                prompt.put(y + index, 2, ("› " if active else "  ") + f"{index + 1} {name}", role)
                 self.hits.append((y + index, y + index + 1, 2, 2 + nav_width,
                                   lambda _x, index=index: self._select_section(index)))
             content_x = nav_width + 2
@@ -536,39 +680,73 @@ class SettingsUI:
             title += " › " + ("Preview defaults" if rows[selected]["kind"] == "preview"
                               else rows[selected]["label"])
         prompt.put(y, content_x, renorm_display.clip(title, width - content_x - 2), "title")
+        if self.switch_error and SECTIONS[self.section][0] == "languages":
+            prompt.put(y + 1, content_x, renorm_display.clip("Switches unavailable: " + self.switch_error,
+                       width - content_x - 2), "warning")
+        elif self._checking is not None:
+            prompt.put(y + 1, content_x, renorm_display.clip("Checking language tools…",
+                       width - content_x - 2), "hint")
+        elif rows and rows[selected]["kind"] in SWITCH_KINDS:
+            hint = ("Auto-start · Enter Expand · Custom LSPs in tools.lua" if rows[selected]["kind"] == "language"
+                    else "Live · Personal LSPs in Editor → Language tools")
+            if rows[selected]["key"] == "typst":
+                hint = "Tinymist · Live preview still works with LSP off"
+            if rows[selected].get("problem"):
+                hint = rows[selected]["problem"]
+            prompt.put(y + 1, content_x, renorm_display.clip(hint, width - content_x - 2), "hint")
         y += 2
         bottom = height - 3
         # Reserve one line for choices only while the content has focus.
         capacity = max(1, bottom - y - (1 if self.focus == "content" else 0))
-        offset = self.offset
-        if selected < offset:
-            offset = selected
-        elif selected >= offset + capacity:
-            offset = selected - capacity + 1
-        offset = max(0, min(offset, max(0, len(rows) - 1)))
+        # Section headings consume space but never receive focus or mouse actions.
+        offset = min(self.offset, selected)
+        used = sum(1 + bool(row.get("heading")) for row in rows[offset:selected + 1])
+        while used > capacity and offset < selected:
+            used -= 1 + bool(rows[offset].get("heading"))
+            offset += 1
         self.offset = offset
-        for index in range(offset, min(len(rows), offset + capacity)):
+        for index in range(offset, len(rows)):
             row = rows[index]
+            if y >= bottom:
+                break
+            if row.get("heading") and y + 1 < bottom:
+                prompt.put(y, content_x, row["heading"], "title")
+                y += 1
             active = index == selected
             focused = active and self.focus == "content"
-            role = "selected" if focused else "body"
+            problem = row.get("problem")
+            role = "selected" if focused else "hint" if problem else "body"
             mark = "› " if focused else "  "
-            value = next(label for value, label in row["options"] if value == row["value"])
-            note = row.get("note", "")
+            value = next((label for value, label in row["options"] if value == row["value"]), "Mixed")
+            if self._checking is not None and row["kind"] in SWITCH_KINDS:
+                value = "Checking…"
+            elif problem:
+                value = "—" if row["kind"] != "language" else "Unavailable"
+            note = "" if self._checking is not None and row["kind"] == "language" else row.get("note", "")
             prefix = mark + row["label"]
             suffix = value + (("  ·  " + note) if note else "")
             room = max(1, width - content_x - 4)
-            left = renorm_display.clip(prefix, room)
+            left = renorm_display.clip(prefix, max(1, room - len(value) - 2))
             gap = max(2, room - renorm_display.display_width(left)
                       - renorm_display.display_width(suffix))
             prompt.put(y, content_x, left, role)
             prompt.put(y, content_x + renorm_display.display_width(left) + gap,
                        renorm_display.clip(suffix, max(1, room - renorm_display.display_width(left) - gap)),
-                       role if not note else "hint")
+                       role if focused or not note else "hint")
             self.hits.append((y, y + 1, content_x, width - 2,
                               lambda _x, index=index: self._select_row(index)))
             y += 1
-            if focused:
+            if focused and self._checking is not None and row["kind"] in SWITCH_KINDS:
+                y += 1
+            elif focused and problem:
+                help_text = ("Enter to inspect components" if row["kind"] == "language"
+                             else "Saved: " + row["value"].title() + " · Space for details")
+                prompt.put(y, content_x + 2, renorm_display.clip(help_text, width - content_x - 4), "hint")
+                y += 1
+            elif focused and row["kind"] == "personal":
+                prompt.put(y, content_x + 2, renorm_display.clip("Enter to open", width - content_x - 4), "hint")
+                y += 1
+            elif focused:
                 line = "   ".join(
                     ("(•) " if value == row["value"] else "( ) ") + label
                     for value, label in row["options"])
@@ -585,7 +763,7 @@ class SettingsUI:
         narrow = width < 72
         if self.focus == "nav":
             hints = ("↑↓ Move  Enter Open  q" if narrow
-                     else "↑↓ Move   Enter Open   q Close")
+                     else "↑↓ Move   Enter Open   r Refresh   q Close")
         elif self.migration == "failed":
             hints = ("Read-only  Esc Nav  q" if narrow
                      else "Read-only   Esc Nav   q Close")
@@ -594,16 +772,18 @@ class SettingsUI:
                                       else "R Reset all") + "  Esc Nav  q" if narrow
                      else "Read-only  " + ("Reset all unavailable" if self.status == "newer"
                                            else "R Reset all") + "  Esc Nav  q Close")
+        elif rows and rows[selected]["kind"] == "personal":
+            hints = "↑↓ Move   Enter Open   Esc Nav   q Close"
         else:
-            hints = ("↑↓ Move  Space Change  r  R  Esc Nav  q" if narrow
-                     else "↑↓ Move   ←→/Space Change   r Reset   R Reset…   Esc Nav   q Close")
+            hints = ("↑↓ Move  Space Change  r Refresh  R Reset  Esc Nav  q" if narrow
+                     else "↑↓ Move   ←→/Space Change   r Refresh   R Reset…   Esc Nav   q Close")
         available = width - 4
         if self.notice:
-            available = max(8, width - renorm_display.display_width(self.notice) - 4)
+            available = max(0, width - renorm_display.display_width(self.notice) - 6)
         prompt.put(height - 2, 2, renorm_display.clip(hints, available), "hint")
         if self.notice:
             prompt.put(height - 2, max(2, width - renorm_display.display_width(self.notice) - 2),
-                       self.notice, self.notice_role)
+                       renorm_display.clip(self.notice, width - 4), self.notice_role)
         if self.migration == "failed":
             prompt.put(height - 3, 2, "Legacy settings could not be migrated; Settings is read-only.",
                        "warning")
@@ -611,8 +791,6 @@ class SettingsUI:
             prompt.put(height - 3, 2, "Settings are damaged; reset all to recover.", "warning")
         elif self.status == "newer":
             prompt.put(height - 3, 2, "Settings were written by a newer version.", "warning")
-        elif self.remote_error:
-            prompt.put(height - 3, 2, renorm_display.clip(self.remote_error, width - 4), "hint")
         prompt.screen.refresh()
 
     def _select_section(self, index):
@@ -624,10 +802,23 @@ class SettingsUI:
     def _select_row(self, index):
         self.row = index
         self.focus = "content"
+        row = self.rows()[index]
+        if row["kind"] == "language":
+            self.expanded_languages ^= {row["key"]}
+        elif row["kind"] == "personal":
+            self._open_personal(row)
 
     def _mouse_value(self, row, value):
         if not self.read_only() and not row["readonly"]:
             self._save(row, value)
+
+    def _read_key(self):
+        while True:
+            try:
+                return self.mouse.read(80 if self._checking is not None else -1)
+            except curses.error:
+                if self._checking is not None and self._checking.done():
+                    return None
 
     def _main(self, screen):
         self.screen = screen
@@ -640,17 +831,16 @@ class SettingsUI:
         self.prompt = renorm_prompt.Prompt(screen, self.theme(), mouse=self.mouse)
         try:
             self.mouse.enable(True)
-            redraw = True
-            while True:
-                if redraw:
-                    self._draw()
-                redraw = True
+            with ThreadPoolExecutor(max_workers=1) as worker:
                 try:
-                    key = self.mouse.read()
-                except curses.error:
-                    continue
-                if self._handle(key):
-                    break
+                    while True:
+                        self._refresh_checks(worker)
+                        self._draw()
+                        key = self._read_key()
+                        if key is not None and self._handle(key):
+                            break
+                finally:
+                    self._cancel_checks()
         finally:
             self.mouse.enable(False)
 
@@ -671,6 +861,185 @@ def run(app):
     return run_ui(app)
 
 
+def _terminal_parts(pane):
+    command = pane.get("terminal_command") or ""
+    if not command:
+        return []
+    try:
+        return shlex.split(command)
+    except ValueError:
+        return command.split()
+
+
+def _pane_id(pane):
+    value = pane.get("pane_id")
+    if value:
+        return str(value)
+    identifier = pane.get("id")
+    if identifier is None:
+        return None
+    return f"plugin_{identifier}" if pane.get("is_plugin") else f"terminal_{identifier}"
+
+
+def _internal_settings_pane(pane):
+    if pane.get("is_plugin") or pane.get("exited"):
+        return False
+    parts = _terminal_parts(pane)
+    if SETTINGS_ARGUMENT not in parts:
+        return False
+    return any(Path(part).name == "renorm" or part.endswith("/bin/renorm") for part in parts)
+
+
+def _parse_clients(output):
+    clients = []
+    lines = (output or "").strip().splitlines()
+    for line in lines[1:] if lines and "CLIENT_ID" in lines[0].upper() else lines:
+        match = re.match(r"^\s*\*?\s*(\d+)\*?\s+(terminal_\d+|plugin_\d+)\b", line)
+        if match:
+            clients.append({"client": match[1], "pane": match[2]})
+    return clients
+
+
+def _origin_pane():
+    return (os.environ.get("ZELLIJ_ORIGIN_PANE_ID")
+            or (f"terminal_{os.environ['ZELLIJ_PANE_ID']}"
+                if os.environ.get("ZELLIJ_PANE_ID") else None))
+
+
+def _run_zellij(manager, session, *arguments):
+    if session:
+        arguments = ("--session", session) + arguments
+    return manager.zellij(*arguments)
+
+
+def _focus_settings(manager, session, pane):
+    try:
+        _run_zellij(manager, session, "action", "show-floating-panes")
+    except (OSError, RuntimeError, sp.SubprocessError):
+        pass
+    target = _pane_id(pane)
+    if not target:
+        return False
+    origin = _origin_pane()
+    clients = []
+    try:
+        result = _run_zellij(manager, session, "action", "list-clients")
+        if result.returncode == 0:
+            clients = _parse_clients(result.stdout)
+    except (OSError, RuntimeError, sp.SubprocessError):
+        clients = []
+    selected = [entry for entry in clients if origin and entry["pane"] == origin]
+    if not selected and len(clients) == 1:
+        selected = clients
+    if selected:
+        for entry in selected:
+            try:
+                _run_zellij(manager, session, "pipe", "--name", "renorm-focus-pane",
+                            "--args", "client=" + entry["client"], "--", target)
+            except (OSError, RuntimeError, sp.SubprocessError):
+                pass
+        deadline = time.monotonic() + 1.0
+        while time.monotonic() < deadline:
+            try:
+                result = _run_zellij(manager, session, "action", "list-clients")
+                current = _parse_clients(result.stdout) if result.returncode == 0 else []
+            except (OSError, RuntimeError, sp.SubprocessError):
+                current = []
+            if selected and all(any(row["client"] == entry["client"] and row["pane"] == target
+                                    for row in current) for entry in selected):
+                return True
+            time.sleep(0.05)
+    try:
+        result = _run_zellij(manager, session, "action", "focus-pane-id", target)
+        focused = result.returncode == 0
+    except (OSError, RuntimeError, sp.SubprocessError):
+        focused = False
+    if not focused:
+        return False
+    deadline = time.monotonic() + 1.0
+    while time.monotonic() < deadline:
+        panes = manager.panes(session) or []
+        existing = next((row for row in panes if _pane_id(row) == target), None)
+        if existing is not None:
+            if existing.get("is_focused"):
+                return True
+            try:
+                listed = _run_zellij(manager, session, "action", "list-clients")
+                current = _parse_clients(listed.stdout) if listed.returncode == 0 else []
+            except (OSError, RuntimeError, sp.SubprocessError):
+                current = []
+            if any(row["pane"] == target for row in current):
+                return True
+        time.sleep(0.05)
+    return False
+
+
+@contextmanager
+def _pane_lock(path):
+    path = Path(path)
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(path, flags, 0o600)
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
+            raise RuntimeError(f"Unsafe Settings pane lock: {path}")
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        os.close(fd)
+
+
 def open_settings(app):
-    return renorm_manager.open_workspace(
-        app, argument=SETTINGS_ARGUMENT, title=SETTINGS_TITLE, namespace="settings")
+    """Open one floating Settings pane for the originating workspace client."""
+    manager = app.manager()
+    session = manager.origin()
+    if not session:
+        raise RuntimeError("RenormTerm Settings can only open inside a workspace")
+    manager.private(manager.store)
+    with _pane_lock(manager.store / "settings-open.lock"):
+        panes = manager.panes(session)
+        if panes is None:
+            raise RuntimeError(f"Could not query workspace: {session}")
+        existing = next((pane for pane in panes if _internal_settings_pane(pane)), None)
+        if existing is not None:
+            if _focus_settings(manager, session, existing):
+                return 0
+            raise RuntimeError("The existing RenormTerm Settings pane could not be focused")
+        with manager.locked() as data:
+            record = data["workspaces"].get(session)
+            if not record:
+                raise RuntimeError(f"Unknown workspace: {session}")
+            cwd = Path(record["path"])
+        try:
+            result = _run_zellij(
+                manager, session, "action", "new-pane", "--floating",
+                "--width", "100%", "--height", "100%", "--close-on-exit",
+                "--name", SETTINGS_TITLE, "--no-focus", "--cwd", str(cwd),
+                "--", str(Path(app.ROOT) / "bin/renorm"), SETTINGS_ARGUMENT)
+        except (OSError, sp.SubprocessError) as error:
+            raise RuntimeError(f"Could not open {SETTINGS_TITLE}: {error}") from error
+        if result.returncode:
+            raise RuntimeError(result.stderr.strip() or f"Could not open {SETTINGS_TITLE}")
+        created = None
+        for token in result.stdout.split():
+            if re.fullmatch(r"terminal_\d+", token):
+                created = token
+                break
+        deadline = time.monotonic() + 3
+        existing = None
+        while time.monotonic() < deadline:
+            panes = manager.panes(session) or []
+            candidates = [pane for pane in panes if _internal_settings_pane(pane)]
+            if created:
+                existing = next((pane for pane in candidates if _pane_id(pane) == created), None)
+            if existing is None and candidates:
+                existing = candidates[0]
+            if existing is not None:
+                break
+            time.sleep(0.05)
+        if existing is None:
+            raise RuntimeError(f"The {SETTINGS_TITLE} pane was not created")
+        if not _focus_settings(manager, session, existing):
+            raise RuntimeError(f"{SETTINGS_TITLE} opened, but its pane could not be focused")
+        return 0

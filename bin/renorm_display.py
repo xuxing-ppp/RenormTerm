@@ -1,7 +1,5 @@
 """Terminal presentation for RenormTerm's list commands."""
 
-import ctypes
-from renorm_platform import utf8proc
 import curses
 from dataclasses import dataclass
 from functools import lru_cache
@@ -10,6 +8,13 @@ from pathlib import Path
 import re
 import sys
 import textwrap
+
+# Ship the Unicode algorithms and tables with the application. The vendored
+# wcwidth package is pure Python and covers both segmentation and widths.
+_VENDOR = Path(__file__).resolve().parent / "vendor"
+if str(_VENDOR) not in sys.path:
+    sys.path.insert(0, str(_VENDOR))
+from wcwidth import iter_graphemes, width as wcwidth_width
 
 # CSI, OSC (including hyperlinks), other terminal strings, and single escapes.
 ANSI = re.compile(
@@ -26,43 +31,15 @@ MISSING = "—"
 STATUS = {"Attached": 23, "Detached": 24, "Closed": 238, MISSING: 238}
 
 
-@lru_cache(maxsize=1)
-def unicode_width():
-    # Ubuntu's Neovim already ships with utf8proc. Use the same Unicode data
-    # for grapheme boundaries and the component widths used for display.
-    library = ctypes.CDLL(utf8proc())
-    library.utf8proc_grapheme_break_stateful.argtypes = (
-        ctypes.c_int32, ctypes.c_int32, ctypes.POINTER(ctypes.c_int32),
-    )
-    library.utf8proc_grapheme_break_stateful.restype = ctypes.c_bool
-    library.utf8proc_charwidth.argtypes = (ctypes.c_int32,)
-    library.utf8proc_charwidth.restype = ctypes.c_int
-    return library
-
-
 def graphemes(value):
     if not value:
         return
-    library = unicode_width()
-    state = ctypes.c_int32()
-    start = 0
-    previous = ord(value[0])
-    for end, char in enumerate(value[1:], 1):
-        current = ord(char)
-        if library.utf8proc_grapheme_break_stateful(previous, current, ctypes.byref(state)):
-            yield value[start:end]
-            start = end
-        previous = current
-    yield value[start:]
+    yield from iter_graphemes(value)
 
 
 @lru_cache(maxsize=1024)
 def cluster_width(cluster):
-    charwidth = unicode_width().utf8proc_charwidth
-    # Joined emoji and decomposed characters occupy a single glyph's cells.
-    if "\ufe0f" in cluster or "\u20e3" in cluster or 0x1F1E6 <= ord(cluster[0]) <= 0x1F1FF:
-        return 2
-    return max(charwidth(ord(char)) for char in cluster)
+    return wcwidth_width(cluster, control_codes="ignore")
 
 
 def display_width(value):
@@ -70,6 +47,8 @@ def display_width(value):
 
 
 def clip(value, width):
+    if width <= 0:
+        return ""
     if display_width(value) <= width:
         return value
     result = []
@@ -102,6 +81,9 @@ def tail_clip(value, width):
 
 
 def wrap(value, width):
+    if width <= 0:
+        yield ""
+        return
     line = []
     used = 0
     for cluster in graphemes(value):

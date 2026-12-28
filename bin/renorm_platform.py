@@ -19,7 +19,8 @@ directory=${0%/*}
 case "$directory" in
     */mason/bin) directory="$directory/../packages/lua-language-server" ;;
 esac
-exec "$directory/libexec/bin/lua-language-server" "$@"
+log=${RENORM_CACHE:-${XDG_CACHE_HOME:-${HOME:-/tmp}/.cache}/renormterm}/lua-language-server
+exec "$directory/libexec/bin/lua-language-server" --logpath="$log" --metapath="$log/meta" "$@"
 """
 
 
@@ -61,10 +62,6 @@ def release_target():
 
 def homebrew():
     return shutil.which("brew") or "/opt/homebrew/bin/brew"
-
-
-def utf8proc():
-    return "/opt/homebrew/opt/utf8proc/lib/libutf8proc.dylib" if DARWIN else "libutf8proc.so.3"
 
 
 def runtime_base():
@@ -109,19 +106,6 @@ def copy_runtime(source, target):
         subprocess.run(["cp", "-a", "--reflink=auto", str(source) + "/.", target], check=True)
 
 
-def preview_ended(pid):
-    if LINUX:
-        return not (Path("/proc") / pid).exists()
-    if DARWIN and int(pid) > 0:
-        try:
-            os.kill(int(pid), 0)
-        except ProcessLookupError:
-            return True
-        except (PermissionError, OverflowError):
-            pass
-    return False
-
-
 def require_managed():
     if not MANAGED:
         raise RuntimeError("Managed project and terminal operations are unavailable on this platform")
@@ -142,7 +126,7 @@ def diagnose_processes(env, manager, *, config=None, validation=None):
             print("Stop and Forget: close verified tmux sessions; detached processes can continue")
         print("Persistent terminals:", state)
         return set()
-    systemd = shutil.which("systemctl", path=env["PATH"])
+    systemd = (validation or {}).get("tools", {}).get("systemctl", {}).get("target")
     available = bool(systemd and subprocess.run(
         [systemd, "--user", "show-environment"], capture_output=True, env=env
     ).returncode == 0 and Path("/sys/fs/cgroup/cgroup.controllers").exists())

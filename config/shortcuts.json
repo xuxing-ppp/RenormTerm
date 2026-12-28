@@ -1,5 +1,8 @@
 {
+  "prefix": "Ctrl+r",
+  "prefixes": {"Ctrl+r":[18], "Ctrl+g":[7], "Ctrl+b":[2], "F8":[27,91,49,57,126]},
   "delay": 250,
+  "delays": [0, 250, 500, 1000],
   "groups": {"c":"Code","f":"Find","g":"Git","p":"Preview","t":"Terminal","l":"Layout","b":"Tabs","w":"Workspace"},
   "actions": [
     ["e","tree","Toggle File Tree"],
@@ -16,7 +19,6 @@
     ["c f","format","Format File","File buffer"],
     ["c v","python","Select Python Interpreter","Python buffer"],
     ["c d","diagnostics","Show Diagnostics","File buffer"],
-    ["m","manager","Manage"],
     [",","settings","Settings"],
     ["?","help","Keyboard Shortcuts"],
     ["t t","terminal","New Terminal Tab","Editor workspace"],
