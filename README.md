@@ -60,6 +60,8 @@ The release bootstrap requires `curl` and a POSIX shell.
 > [reinstallation instructions](docs/installation.md#upgrading-from-earlier-releases)
 > to install 0.3.0. The old upgrade command cannot make this switch.
 
+See [what changed in 0.3.0](docs/releases/v0.3.0.md).
+
 Review the install plan, then install the latest stable release:
 
 ```sh
@@ -158,9 +160,13 @@ preview settings and controls.
 
 ## Manager and Settings
 
-Manager is a standalone terminal maintenance tool. Open it in any terminal with
-`renorm manage`; it does not require a workspace, Zellij, tmux, Neovim, Git,
-Node or any optional Core dependency.
+### Manager · Install and check tools
+
+Run `renorm manage` in a terminal. You can use Manager even when the workspace
+cannot start. Open **Packages** to check which installation each tool uses,
+whether it is compatible and which version was found.
+
+![Manager on Ubuntu showing the three main pages and the Core package list with Private Neovim and Shared system tools](assets/manager.png)
 
 Use ↑/↓ or `1`–`3` to preview **Overview**, **Packages** and **Maintenance**.
 Press Enter or click to open a page. In Packages use ←/→ or Tab to switch
@@ -196,17 +202,27 @@ dependencies are unavailable. For ordinary Private language tools, a new install
 the current Mason registry version. Repair reuses the recorded version.
 Tinymist stays pinned for Typst preview and navigation.
 
-Open `renorm settings` or use the workspace shortcut `,`. **3 Preview** selects
-how to open documents and when to refresh them. **5 Languages** controls
-built-in language servers and automatic linting. Standalone Settings checks
-these tools in the background on open and on `r`, reusing valid results.
-Enter expands a language. Space toggles available items across running
-workspaces. The active tools stay fixed. Dimmed entries keep their preferences.
-Review missing tools in **Manager → Packages**. If a workspace cannot be
-reached, reopen it to apply saved changes. Turning off the Typst language
-server leaves live preview running until the last preview finishes.
+### Settings · Choose what starts automatically
 
-Packages lists the built-in choices. You can [customize or replace ordinary
+Run `renorm settings` or press the workspace prefix followed by `,`.
+Open **5 Languages** and press Enter on Python, for example, to control
+Pyright and Ruff separately.
+
+![Settings on macOS showing separate switches for the Python language server and automatic linting](assets/settings.png)
+
+Press Space to toggle an available service across running workspaces. If a
+workspace cannot be reached, reopen it to pick up the change. Turning off the
+Typst language server leaves live preview running until the last preview closes.
+
+Standalone Settings checks language tools in the background on open and on
+`r`. Dimmed entries keep their preferences. Check missing tools in
+**Manager → Packages**. Use **3 Preview** to choose how to open documents
+and when to refresh them.
+
+### Personal Neovim configuration
+
+**Manager → Packages → Language Tools** lists the built-in choices.
+You can [customize or replace ordinary
 language servers](docs/installation.md#plugins-and-language-tools) in
 `~/.config/renormterm/editor/tools.lua`. Tinymist is reserved for Typst preview
 and navigation. Personal servers have their own startup settings.

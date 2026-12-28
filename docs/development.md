@@ -165,6 +165,12 @@ without creating a tag or Release. Publishing requires a tag whose commit is
 the built revision and an existing tag name that does not already have a
 Release. The workflow does not overwrite an existing release.
 
+Write the GitHub release body in `docs/releases/vVERSION.md` before tagging.
+Both platform builds include it in the workflow artifacts and the publish
+job compares the copies before using the Ubuntu copy as the release body.
+For a version without a notes file, the workflow links to its installation
+guide. The downloadable application archive and checksum stay separate.
+
 ## Feature Extension Guide
 
 ### Declare the integration

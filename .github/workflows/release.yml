@@ -98,6 +98,17 @@ jobs:
             > dist/artifact-id.txt
           test -f "dist/renormterm-$VERSION.tar.gz.sha256"
           grep -F "  renormterm-$VERSION.tar.gz" "dist/renormterm-$VERSION.tar.gz.sha256"
+      - name: Prepare release notes
+        run: |
+          set -eu
+          notes="docs/releases/$TAG.md"
+          if test -f "$notes"; then
+            cp "$notes" dist/release-notes.md
+          else
+            printf 'RenormTerm %s\n\n[Installation and upgrade guide](https://github.com/%s/blob/%s/docs/installation.md)\n' \
+              "$VERSION" "$GITHUB_REPOSITORY" "$TAG" > dist/release-notes.md
+          fi
+          test -s dist/release-notes.md
       - uses: actions/upload-artifact@v4
         with:
           name: release-${{ matrix.label }}
@@ -105,6 +116,7 @@ jobs:
             dist/renormterm-${{ env.VERSION }}.tar.gz
             dist/renormterm-${{ env.VERSION }}.tar.gz.sha256
             dist/artifact-id.txt
+            dist/release-notes.md
           if-no-files-found: error
 
   publish:
@@ -131,6 +143,7 @@ jobs:
           test -f "$ubuntu" && test -f "$ubuntu.sha256"
           test -f "$macos" && test -f "$macos.sha256"
           cmp "dist/release-ubuntu/artifact-id.txt" "dist/release-macos/artifact-id.txt"
+          cmp "dist/release-ubuntu/release-notes.md" "dist/release-macos/release-notes.md"
       - name: Refuse to overwrite an existing release
         if: env.PUBLISH == 'true'
         run: |
@@ -145,6 +158,4 @@ jobs:
           asset="dist/release-ubuntu/renormterm-$VERSION.tar.gz"
           gh release create "$TAG" "$asset" "$asset.sha256" --verify-tag \
             --repo "$GITHUB_REPOSITORY" --title "RenormTerm $VERSION" \
-            --notes "RenormTerm $VERSION
-
-          Coming from v0.1.0, v0.2.0 or v0.2.1? Back up your files before uninstalling. Follow the [reinstallation instructions](https://github.com/$GITHUB_REPOSITORY/blob/$TAG/docs/installation.md#upgrading-from-earlier-releases)."
+            --notes-file dist/release-ubuntu/release-notes.md
